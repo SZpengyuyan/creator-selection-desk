@@ -8,6 +8,12 @@ vm.runInNewContext(readFileSync(join(__dirname, '../lib/parser.js'), 'utf8'), co
 const { safeProfileUrl, parseProfileText, parseCardText, parseListRow, parseSceneText, parseWechatText, summarizeProducts } = context.module.exports;
 const PROFILE = 'https://buyin.jinritemai.com/dashboard/servicehall/daren-profile?uid=v2_test123&tracking=remove-me';
 
+test('personal care sample recognizes eye mask, hand mask and body oil', () => {
+  const result = summarizeProducts(['修护眼膜', '滋润手膜', '身体精油', '清香洗发水'], 4);
+  assert.equal(result.productSampleSize, 4);
+  assert.equal(result.skincareHits, 3);
+});
+
 test('profile URL rejects unsafe origins and retains only uid', () => {
   assert.equal(safeProfileUrl(PROFILE), 'https://buyin.jinritemai.com/dashboard/servicehall/daren-profile?uid=v2_test123');
   assert.equal(safeProfileUrl('https://buyin.jinritemai.com.evil.test/dashboard/servicehall/daren-profile?uid=abc'), null);

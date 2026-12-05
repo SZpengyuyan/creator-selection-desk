@@ -8,9 +8,11 @@ const config = extra => ({
   configured: true,
   category: '个人护理',
   productPrice: null,
+  priceMin: null,
+  priceMax: null,
   minSettlement: null,
   maxSettlement: null,
-  weights: { category: 35, price: 25, settlement: 15, liveShare: 15, gpm: 5, liveSessions: 5, skincare: 0, scene: 0 },
+  weights: { category: 35, price: 25, settlement: 15, liveShare: 15, gpm: 5, liveSessions: 5, skincare: 0, scene: 0, liveProductSales: 0 },
   ...extra
 });
 const creator = extra => ({
@@ -84,12 +86,11 @@ test('an interval crossing a hard threshold is unresolved rather than accepted',
   assert.ok(result.missing.includes('直播结算范围'));
 });
 
-test('unknown enabled data remains in the denominator, avoiding inflated scores', () => {
-  const result = scoreCreator(creator({ avgPrice: null }), config({ priceMin: 20, priceMax: 60 }));
+test('missing price samples remain unknown even if average price exists', () => {
+  const result = scoreCreator(creator({ avgPrice: '99' }), config({ productPrice: 99, priceMin: 50, priceMax: 150 }));
   assert.equal(result.grade, '待核实');
-  assert.equal(result.score, 58);
-  assert.equal(result.coverage, 58);
-  assert.ok(result.missing.includes('价格适配'));
+  assert.equal(result.dimensions.find(x => x.key === 'price').score, null);
+  assert.ok(result.missing.includes('商品价格带'));
 });
 
 test('a known failed threshold is separate from absent evidence', () => {
@@ -100,11 +101,12 @@ test('a known failed threshold is separate from absent evidence', () => {
   assert.ok(result.hardFailures.some(x => x.includes('直播场次')));
 });
 
-test('price overlap is unresolved; a disjoint price band fails', () => {
-  const settings = config({ priceMin: 30, priceMax: 60 });
-  assert.equal(scoreCreator(creator({ avgPrice: '20-40' }), settings).grade, '待核实');
-  assert.equal(scoreCreator(creator({ avgPrice: '10-20' }), settings).grade, '不符合');
-  assert.equal(scoreCreator(creator({ avgPrice: '35-45' }), settings).eligible, true);
+test('sample price distribution preserves uncertain interval and does not use average', () => {
+  const settings = config({ productPrice: 99, priceMin: 50, priceMax: 150 });
+  const result = scoreCreator(creator({ observedProductPrices: ['¥99', '120', '20'] }), settings);
+  assert.ok(Math.abs(result.dimensions.find(x => x.key === 'price').score - 200 / 3) < 0.00001);
+  assert.match(result.dimensions.find(x => x.key === 'price').reason, /3 件商品价格中 2 件/);
+  assert.equal(scoreCreator(creator({ observedProductPrices: ['40-60'] }), settings).dimensions.find(x => x.key === 'price').score, null);
 });
 
 test('out-of-range share cannot be trusted as full evidence', () => {
@@ -122,7 +124,7 @@ test('configuration rejects impossible numerical boundaries', () => {
   assert.throws(() => normalizeConfig(config({ minSettlement: 1000000, maxSettlement: 100000 })), /直播结算/);
   assert.throws(() => normalizeConfig(config({ productPrice: 0 })), /售价/);
   assert.throws(() => normalizeConfig(config({ weights: Object.fromEntries(Object.keys(DEFAULT_CONFIG.weights).map(key => [key, 0])) })), /权重/);
-  assert.throws(() => normalizeConfig(config({ weights: { ...config().weights, category: 0 } })), /权重/);
+  assert.throws(() => normalizeConfig(config({ weights: Object.fromEntries(Object.keys(DEFAULT_CONFIG.weights).map(k => [k, 0])) })), /权重/);
 });
 
 test('live settlement is read directly or explicitly derived, never confused with total sales', () => {
@@ -152,12 +154,11 @@ test('missing observation period prevents formal time-based grades', () => {
   assert.equal(priceBandOnly.grade, '待核实');
 });
 
-test('99-yuan product price gives a soft proportional score rather than a hard rejection', () => {
-  const settings = config({ productPrice: 99 });
-  const result = scoreCreator(creator({ avgPrice: '33' }), settings);
+test('target price compares actual product prices in chosen band', () => {
+  const settings = config({ productPrice: 99, priceMin: 50, priceMax: 150 });
+  const result = scoreCreator(creator({ avgPrice: '500', observedProductPrices: ['80', '120', '180'] }), settings);
   assert.equal(result.eligible, true);
-  assert.equal(result.hardFailures.length, 0);
-  assert.ok(Math.abs(result.dimensions.find(x => x.key === 'price').score - 100 / 3) < 0.0001);
+  assert.ok(Math.abs(result.dimensions.find(x => x.key === 'price').score - 200 / 3) < 0.00001);
 });
 
 test('skincare sample scores describe observed samples without fabricating history', () => {
@@ -170,19 +171,35 @@ test('skincare sample scores describe observed samples without fabricating histo
   assert.equal(scoreCreator(creator({ productSampleSize: 10, skincareHits: 11 }), settings).grade, '待核实');
 });
 
-test('scene scoring requires comparable periods and sufficient observed metrics', () => {
+test('live scene benchmarks work without peer comparisons and remain soft references', () => {
   const settings = config({ weights: { ...config().weights, scene: 30 } });
-  const group = [
-    creator({ id: 'scene-a', scenePeriod: '2026/11/05 至 2026/12/05', scene: { avgOnline: '100', avgWatchDuration: '30秒' } }),
-    creator({ id: 'scene-b', scenePeriod: '2026/11/05 至 2026/12/05', scene: { avgOnline: '200', avgWatchDuration: '1:00' } }),
-    creator({ id: 'scene-c', scenePeriod: '2026/11/05 至 2026/12/05', scene: { avgOnline: '300', avgWatchDuration: '1分30秒' } })
-  ];
-  const dimension = scoreCreator(group[2], settings, group).dimensions.find(x => x.key === 'scene');
-  assert.equal(dimension.score, 100);
-  assert.match(dimension.reason, /本批相对表现/);
-  assert.equal(scoreCreator(group[2], settings, group.slice(1)).grade, '待核实');
-  const mixedPeriods = [group[0], group[1], { ...group[2], scenePeriod: '近7天' }];
-  assert.equal(scoreCreator(mixedPeriods[2], settings, mixedPeriods).grade, '待核实');
+  const row = creator({ sceneVerifiedLive: true, scenePeriod: '2026/11/05 至 2026/12/05', scene: { avgOnline: '200', avgWatchDuration: '5分' } });
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'scene').score, 70);
+  row.scene = { avgOnline: '400', avgWatchDuration: '10分' };
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'scene').score, 100);
+  row.scene.avgWatchDuration = null;
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'scene').score, null);
+  row.scene.avgWatchDuration = '5分'; row.sceneVerifiedLive = false;
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'scene').score, null);
+});
+
+test('only explicitly scoped per-live product sales count toward 250 benchmark', () => {
+  const settings = config({ weights: { ...config().weights, liveProductSales: 20 } });
+  const row = creator({ liveProductSales: ['250-500', '0-250'] });
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'liveProductSales').score, null);
+  row.liveProductSalesScope = 'single-live-product';
+  row.liveProductSales = ['250-500', '100-200'];
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'liveProductSales').score, 49);
+  row.liveProductSales = ['100-300'];
+  assert.equal(scoreCreator(row, settings).dimensions.find(x => x.key === 'liveProductSales').score, null);
+});
+
+test('legacy config upgrades its pricing and scoring defaults', () => {
+  const value = normalizeConfig({ version: 1, category: '个护家清', configured: true, weights: { scene: 30 } });
+  assert.equal(value.version, 2);
+  assert.equal(value.priceMin, 50);
+  assert.equal(value.priceMax, 150);
+  assert.equal(value.weights.liveProductSales, 20);
 });
 
 test('profile URLs are constrained to the expected host, path, and identity', () => {
