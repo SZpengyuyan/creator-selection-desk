@@ -1,0 +1,554 @@
+(function () {
+  'use strict';
+  if (location.hostname !== 'buyin.jinritemai.com' || location.protocol !== 'https:') return;
+  const Parser = globalThis.CreatorParser;
+  if (!Parser || !globalThis.chrome?.runtime?.onMessage) return;
+
+  const previous = globalThis.__CREATOR_COLLECTOR_V3__;
+  if (previous?.listener && chrome.runtime.onMessage.hasListener(previous.listener)) return;
+  if (previous?.task) previous.task.stopped = true;
+  const state = { task: null, listener: null };
+  globalThis.__CREATOR_COLLECTOR_V3__ = state;
+  const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+  const cleanSourceUrl = () => `${location.origin}${location.pathname}`;
+  const isProfile = () => /(?:^|\/)daren-profile\/?$/.test(location.pathname);
+  const isList = () => /(?:^|\/)(?:daren-square|author-square|daren-search)\/?$/.test(location.pathname);
+
+  function visible(element) {
+    if (!element || !element.isConnected || !element.getClientRects().length) return false;
+    const style = getComputedStyle(element);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  }
+
+  function pageText() {
+    return document.body?.innerText || '';
+  }
+
+  function wechatRow() {
+    // The observed contact line contains its own eye control. Never click an
+    // unrelated eye, copy button, or a contact reference in the biography.
+    const labels = Array.from(document.querySelectorAll('span, div, p, label')).filter(element => {
+      const text = (element.innerText || '').trim();
+      return visible(element) && text.length <= 350 && /^(?:达人)?微信号\s*[:：]/.test(text);
+    }).sort((a, b) => a.innerText.length - b.innerText.length);
+    let fallback = labels.length ? labels[0] : null;
+    for (const label of labels) {
+      for (let row = label, depth = 0; row && row !== document.body && depth < 4; row = row.parentElement, depth++) {
+        const text = (row.innerText || '').trim();
+        if (text.length > 350 || !/^(?:达人)?微信号\s*[:：]/.test(text)) break;
+        // Some versions split the label and masked value into sibling spans.
+        // Keep their shared local row even if no recognized eye is present.
+        if (text.replace(/^(?:达人)?微信号\s*[:：]\s*/, '').trim()) fallback = row;
+        const eye = row.querySelector('[class*="contact-item-btn"]');
+        if (eye && visible(eye)) return { row, eye };
+      }
+    }
+    return fallback ? { row: fallback, eye: null } : null;
+  }
+
+  async function extractWechat() {
+    const read = () => Parser.parseWechatText(wechatRow()?.row.innerText || pageText());
+    let result = read();
+    if (result.wechatStatus === 'masked') {
+      const eye = wechatRow()?.eye;
+      if (eye) {
+        eye.click();
+        result = await waitFor(() => {
+          const current = read();
+          if (['collected', 'unavailable', 'restricted'].includes(current.wechatStatus)) return current;
+          const blocked = Array.from(document.querySelectorAll('[role="dialog"], [role="alert"], [class*="message-notice"]')).find(element => visible(element) && /(?:微信|联系方式|查看).*(?:次数|上限|限额|不足|权限|验证)|(?:今日|每日).*(?:次数|上限|限额)/.test(element.innerText || ''));
+          return blocked ? { wechat: null, wechatStatus: 'restricted', evidence: { wechat: '平台提示联系方式查看受限，请在原页核实。' } } : null;
+        }, 6500) || read();
+        if (result.wechatStatus === 'masked') result.evidence.wechat = '已点击微信行的小眼睛，但等待后仍为掩码，未保存星号。';
+      } else result.evidence.wechat = '微信仍为掩码，未找到可识别的微信查看按钮。';
+    }
+    if (result.wechatStatus === 'collected') result.wechatCapturedAt = new Date().toISOString();
+    return result;
+  }
+
+  function assertAccessiblePage() {
+    const text = pageText();
+    const blockMessage = text.match(/拖动滑块完成验证|请完成下方验证|请完成安全验证|访问过于频繁|操作过于频繁|请先登录|登录后查看|账号无权访问|暂无查看权限/);
+    if (blockMessage) throw new Error(`页面提示“${blockMessage[0]}”，扫描已暂停，请在原网页处理后重新开始。`);
+  }
+
+  function activeTask(task) {
+    return state.task === task && !task.stopped;
+  }
+
+  async function notify(task, type, data) {
+    if (!activeTask(task)) return false;
+    try {
+      const response = await chrome.runtime.sendMessage({ type, runId: task.runId, ...data });
+      if (response?.ok === false) {
+        task.stopped = true;
+        return false;
+      }
+      return activeTask(task);
+    } catch (_) {
+      task.stopped = true;
+      return false;
+    }
+  }
+
+  function profileAnchors(root = document) {
+    return Array.from(root.querySelectorAll('a[href]')).filter(anchor => visible(anchor) && Parser.safeProfileUrl(anchor.href));
+  }
+
+  function cardContainer(anchor) {
+    const row = anchor.closest('tr, [role="row"], [data-row-key]');
+    if (row && row.innerText?.length < 7000) return row;
+    let chosen = anchor;
+    let element = anchor;
+    for (let depth = 0; element?.parentElement && depth < 7; depth++) {
+      element = element.parentElement;
+      if (element === document.body || element === document.documentElement) break;
+      const urls = new Set(profileAnchors(element).map(link => Parser.safeProfileUrl(link.href)));
+      const text = element.innerText?.trim() || '';
+      if (urls.size > 1 || text.length > 5000) break;
+      if (urls.size === 1 && text.length >= (chosen.innerText?.length || 0)) chosen = element;
+    }
+    return chosen;
+  }
+
+  function linkName(anchor) {
+    const direct = (anchor.innerText || '').trim();
+    if (direct && direct.length <= 70 && !/^(查看|进入|打开|达人)?(主页|详情|达人主页)$/.test(direct) && !/\n/.test(direct)) return direct;
+    const labelled = anchor.getAttribute('aria-label') || anchor.getAttribute('title') || '';
+    if (labelled && labelled.length <= 70 && !/(查看|进入|打开).*(主页|详情)/.test(labelled)) return labelled;
+    return undefined;
+  }
+
+  function nextPageControl() {
+    if (!isList()) return { element: null, hasNext: null, reason: '当前地址不是已支持的达人列表页，不执行分页。' };
+    const selectors = '[title="下一页"], [aria-label="下一页"], [aria-label="Next Page"], [title="Next Page"], .ant-pagination-next, [class*="pagination-next"]';
+    const candidates = Array.from(document.querySelectorAll(selectors)).filter(element => {
+      if (!visible(element) || element.closest('[role="dialog"]')) return false;
+      return Boolean(element.closest('[class*="pagination"], nav, [role="navigation"], [aria-label*="分页"]'));
+    });
+    const controls = Array.from(new Set(candidates.map(element => element.closest('li') || element)));
+    if (controls.length !== 1) {
+      return { element: null, hasNext: null, candidateCount: controls.length, reason: controls.length ? '发现多个分页区域，为防止翻错表格已停止。' : '未识别到达人列表分页控件。' };
+    }
+    const control = controls[0];
+    const button = control.matches('button') ? control : control.querySelector('button');
+    const disabled = control.getAttribute('aria-disabled') === 'true' || control.hasAttribute('disabled') || /(?:^|[\s_-])disabled(?:[\s_-]|$)/i.test(String(control.className)) || Boolean(button?.disabled) || button?.getAttribute('aria-disabled') === 'true';
+    return { element: control, hasNext: !disabled, candidateCount: 1, reason: disabled ? '已到最后一页。' : '' };
+  }
+
+  function extractList() {
+    assertAccessiblePage();
+    if (isProfile()) throw new Error('当前是达人主页，请切换到达人广场列表后开始扫描。');
+    const deduplicated = new Map();
+    // This rendered DOM layout was observed in the live creator square: the
+    // header and body use separate tables; data-row-key is the profile UID.
+    const headerTable = Array.from(document.querySelectorAll('table')).find(table => {
+      const headers = Array.from(table.querySelectorAll('thead th')).map(cell => cell.innerText || '');
+      return headers.some(label => /达人信息/.test(label)) && headers.some(label => /直播结算总额/.test(label));
+    });
+    if (headerTable) {
+      const headers = Array.from(headerTable.querySelectorAll('thead th')).map(cell => (cell.innerText || cell.getAttribute('aria-label') || '').trim());
+      const infoIndex = headers.findIndex(label => /达人信息/.test(label));
+      const periodText = pageText().match(/以下数据均为达人\s*近\s*(?:7|15|30|60|90)\s*天数据[^\n]*/)?.[0] || '';
+      const period = periodText.match(/近\s*(?:7|15|30|60|90)\s*天/)?.[0] || null;
+      for (const row of document.querySelectorAll('tbody tr[data-row-key]')) {
+        if (!visible(row) || row.getAttribute('aria-hidden') === 'true' || /measure-row/.test(String(row.className))) continue;
+        const uid = row.getAttribute('data-row-key');
+        const profileUrl = Parser.safeProfileUrl(`https://buyin.jinritemai.com/dashboard/servicehall/daren-profile?uid=${encodeURIComponent(uid || '')}`);
+        if (!profileUrl) continue;
+        const cells = Array.from(row.children).filter(cell => cell.tagName === 'TD' || cell.getAttribute('role') === 'cell');
+        const infoCell = cells[infoIndex];
+        if (!infoCell) continue;
+        const name = (infoCell.querySelector('[class*="index-module__title___"]')?.innerText || '').trim();
+        const descriptors = Array.from(infoCell.querySelectorAll('._daren-cell-desc > div > span')).map(span => (span.innerText || '').trim()).filter(Boolean);
+        const category = descriptors[0] || null;
+        const contentTheme = descriptors.slice(1).find(value => !/[·•]|所在地|省|市/.test(value)) || null;
+        const location = descriptors.slice(1).find(value => /[·•]|所在地/.test(value)) || null;
+        const creator = Parser.parseListRow(cells.map(cell => cell.innerText || ''), headers, name, profileUrl, { category, contentTheme, location, period, periodEvidence: periodText, sourceUrl: cleanSourceUrl() });
+        if (creator) deduplicated.set(creator.id, creator);
+      }
+    }
+    for (const anchor of profileAnchors()) {
+      const profileUrl = Parser.safeProfileUrl(anchor.href);
+      const container = cardContainer(anchor);
+      const creator = Parser.parseCardText(container.innerText || '', profileUrl, linkName(anchor));
+      if (!creator) continue;
+      creator.sourceUrl = cleanSourceUrl();
+      const previous = deduplicated.get(creator.id);
+      if (!previous || Object.keys(creator.evidence).length > Object.keys(previous.evidence).length) deduplicated.set(creator.id, creator);
+    }
+    const creators = Array.from(deduplicated.values());
+    const next = nextPageControl();
+    return {
+      creators,
+      profileUrls: creators.map(creator => creator.profileUrl),
+      pageUrl: cleanSourceUrl(),
+      hasNext: next.hasNext,
+      issues: creators.length ? (next.reason && next.hasNext === null ? [next.reason] : []) : ['没有识别到达人数据行身份或同域主页链接；当前列表结构可能需要适配，未采集任何虚构记录。'],
+    };
+  }
+
+  async function waitFor(predicate, timeout = 10000, task) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (task && !activeTask(task)) throw new Error('扫描已停止。');
+      assertAccessiblePage();
+      const result = predicate();
+      if (result) return result;
+      await delay(350);
+    }
+    return null;
+  }
+
+  function extractProducts() {
+    const productNames = [];
+    const visitedRows = new Set();
+    const productHeaders = table => {
+      const headers = Array.from(table.querySelectorAll('thead th, [role="columnheader"]')).map(cell => (cell.innerText || '').trim());
+      return headers.some(label => /^商品信息(?:\s|$)/.test(label)) && headers.some(label => /^店铺信息/.test(label)) && headers.some(label => /到手价/.test(label)) ? headers : null;
+    };
+    for (const table of document.querySelectorAll('table, [role="table"]')) {
+      if (!visible(table)) continue;
+      const headers = productHeaders(table);
+      if (!headers) continue;
+      const productIndex = headers.findIndex(label => /^商品信息(?:\s|$)/.test(label));
+      let scope = table;
+      // Sticky headers can live in a different table from the product rows.
+      // Stay inside one table component and require one unambiguous product header.
+      for (let ancestor = table.parentElement, depth = 0; ancestor && depth < 7; ancestor = ancestor.parentElement, depth++) {
+        if (!/table-(?:wrapper|container|content)/.test(String(ancestor.className))) continue;
+        const tables = Array.from(ancestor.querySelectorAll('table, [role="table"]'));
+        if (tables.filter(candidate => productHeaders(candidate)).length === 1) {
+          scope = ancestor;
+          if (tables.length > 1) break;
+        }
+      }
+      for (const row of scope.querySelectorAll('tbody tr, [role="row"]')) {
+        if (visitedRows.has(row) || !visible(row) || row.getAttribute('aria-hidden') === 'true' || /measure-row/.test(String(row.className))) continue;
+        visitedRows.add(row);
+        const cells = Array.from(row.children).filter(cell => cell.tagName === 'TD' || cell.getAttribute('role') === 'cell' || cell.getAttribute('role') === 'gridcell');
+        let headerLength = headers.length;
+        while (headerLength > cells.length && !headers[headerLength - 1]) headerLength--;
+        if (cells.length !== headerLength) continue;
+        const name = (cells[productIndex]?.innerText || '').trim();
+        if (name && name.length <= 500 && !/^商品信息$/.test(name)) productNames.push(name);
+      }
+    }
+    const totalText = pageText().replace(/\s+/g, ' ').match(/共\s*([\d,]+)\s*个带货商品/);
+    const total = totalText ? Number(totalText[1].replace(/,/g, '')) : null;
+    return Parser.summarizeProducts(productNames, total);
+  }
+
+  function scenePanel(sceneTab) {
+    const panelId = sceneTab.getAttribute('aria-controls');
+    const panel = panelId ? document.getElementById(panelId) : document.querySelector('[role="tabpanel"][aria-labelledby="daren-profile-main-tabs-tab-3"]');
+    // The current live site exposes an empty ARIA tab panel; its actual scene
+    // content is rendered as a sibling. Do not let the empty stub hide it.
+    return panel && visible(panel) && (panel.innerText || '').trim() ? panel : null;
+  }
+
+  function liveSceneControl(sceneTab) {
+    const panel = scenePanel(sceneTab) || document.body;
+    if (!panel || !visible(panel)) return null;
+    const controls = Array.from(panel.querySelectorAll('[role="tab"], [role="radio"], input[type="radio"]'));
+    return controls.find(control => {
+      if (!visible(control) && !visible(control.closest('label'))) return false;
+      const label = (control.innerText || control.getAttribute('aria-label') || control.closest('label')?.innerText || '').trim();
+      return /^(?:直播|直播带货|直播场景)$/.test(label);
+    }) || null;
+  }
+
+  function selectedControl(control) {
+    return Boolean(control && (control.getAttribute('aria-selected') === 'true' || control.getAttribute('aria-checked') === 'true' || control.checked === true));
+  }
+
+  function sceneText(sceneTab) {
+    const panel = scenePanel(sceneTab);
+    if (panel && visible(panel)) {
+      const ownText = panel.innerText || '';
+      const globalPeriod = pageText().match(/(?:数据统计时间|统计周期|数据周期)\s*[:：]?\s*(?:\d{4}[\/年.-]\d{1,2}[\/月.-]\d{1,2}日?\s*(?:至|到|~|～|—|–|-)\s*\d{4}[\/年.-]\d{1,2}[\/月.-]\d{1,2}日?|近\s*\d+\s*天)/)?.[0];
+      return globalPeriod && !/(?:数据统计时间|统计周期|数据周期)/.test(ownText) ? `${globalPeriod}\n${ownText}` : ownText;
+    }
+    // If a tab panel is not exposed, only read after the data pane has gone away.
+    return !/直播带货数据/.test(pageText()) ? pageText() : '';
+  }
+
+  async function extractProfile(options = {}) {
+    assertAccessiblePage();
+    const profileUrl = Parser.safeProfileUrl(location.href);
+    if (!profileUrl) throw new Error('当前页面不是受支持的精选联盟达人主页。');
+    const expectedName = typeof options.expectedName === 'string' ? options.expectedName.trim() : '';
+    const containsExpectedName = text => !expectedName || text.replace(/\s+/g, '').includes(expectedName.replace(/\s+/g, ''));
+    // SPA navigation may finish before the creator identity or tabs mount.
+    // A generic “粉丝分析” skeleton is not evidence that a profile has loaded.
+    const mounted = await waitFor(() => {
+      const text = pageText();
+      const parsed = Parser.parseProfileText(text, profileUrl);
+      const tab = document.getElementById('daren-profile-main-tabs-tab-4');
+      return parsed?.name && tab && visible(tab) && containsExpectedName(text) ? { dataTab: tab } : null;
+    }, 15000);
+    if (!mounted) throw new Error('达人身份或带货分析页签尚未加载，未将页面骨架记为采集成功。');
+    const originalTab = document.querySelector('[id^="daren-profile-main-tabs-tab-"][aria-selected="true"]');
+    let switched = false;
+    let creator;
+    let contact;
+    try {
+      try { contact = await extractWechat(); }
+      catch (_) { contact = { wechat: null, wechatStatus: 'failed', evidence: { wechat: '读取微信时发生错误，可在原主页重试。' } }; }
+      if (options.switchTabs) {
+        const dataTab = document.getElementById('daren-profile-main-tabs-tab-4') || mounted.dataTab;
+        if (dataTab && visible(dataTab) && dataTab.getAttribute('aria-selected') !== 'true') {
+          dataTab.click();
+          switched = true;
+        }
+      }
+      let stableSignature = '', stableSince = 0;
+      creator = await waitFor(() => {
+        const text = pageText();
+        const parsed = Parser.parseProfileText(text, profileUrl);
+        if (!parsed?.name || !containsExpectedName(text)) return null;
+        if (options.switchTabs && !/直播带货数据|直播平均件单价|直播平均客单价/.test(text)) return null;
+        const keys = ['settlement', 'liveSettlement', 'liveShare', 'avgPrice', 'gpm'];
+        const hasActualValue = keys.some(key => Number.parseFloat(String(parsed[key] || '').replace(/[¥￥,，\s]/g, '')) > 0);
+        if (!hasActualValue) return null;
+        const signature = JSON.stringify(keys.map(key => parsed[key]));
+        if (signature !== stableSignature) { stableSignature = signature; stableSince = Date.now(); return null; }
+        return Date.now() - stableSince >= 800 ? parsed : null;
+      }, 12000);
+      if (!creator) {
+        creator = Parser.parseProfileText(pageText(), profileUrl);
+        if (!creator?.name || !containsExpectedName(pageText())) throw new Error('带货分析达人身份无法核实，已暂停。');
+        for (const key of ['settlement', 'liveSettlement', 'liveShare', 'avgPrice', 'gpm']) { creator[key] = null; delete creator.evidence[key]; }
+        creator.issues.push('未读取到稳定的带货分析数值；未将加载占位的零值当成真实业绩，仍尝试补充商品样本与直播场景。');
+      }
+      let productSample = extractProducts();
+      if (!productSample.productSampleSize) productSample = await waitFor(() => {
+        const sample = extractProducts();
+        return sample.productSampleSize ? sample : null;
+      }, 4500) || productSample;
+      Object.assign(creator, productSample);
+      creator.evidence.productNames = `当前可见商品表采样${creator.productSampleSize}个商品，其中${creator.skincareHits}个名称命中护肤关键词；不代表完整历史商品。`;
+      if (options.switchTabs) {
+        const sceneTab = document.getElementById('daren-profile-main-tabs-tab-3');
+        if (sceneTab && visible(sceneTab)) {
+          sceneTab.click();
+          switched = true;
+          await waitFor(() => sceneTab.getAttribute('aria-selected') === 'true' && sceneText(sceneTab).trim(), 4500);
+          const liveControl = await waitFor(() => liveSceneControl(sceneTab), 4500);
+          if (liveControl && !selectedControl(liveControl)) {
+            liveControl.click();
+            await waitFor(() => selectedControl(liveControl), 4500);
+          }
+          let lastScene = null;
+          const sceneResult = await waitFor(() => {
+            if (sceneTab.getAttribute('aria-selected') !== 'true') return null;
+            const text = sceneText(sceneTab);
+            if (!text.trim()) return null;
+            const parsed = Parser.parseSceneText(text, { confirmedLive: selectedControl(liveControl) });
+            lastScene = parsed;
+            return Object.values(parsed.scene).some(value => value !== null) ? parsed : null;
+          }, 4500);
+          if (sceneResult) {
+            creator.scene = sceneResult.scene;
+            creator.scenePeriod = sceneResult.scenePeriod;
+            creator.sceneVerifiedLive = sceneResult.sceneVerifiedLive;
+            Object.assign(creator.evidence, sceneResult.evidence);
+            if (sceneResult.scene.settlement && sceneResult.scenePeriod && sceneResult.scenePeriod === creator.period) {
+              creator.liveSettlement = sceneResult.scene.settlement;
+              creator.evidence.liveSettlement = `场景分析（已确认同统计周期）直接展示直播结算额：${sceneResult.evidence['scene.settlement']}`;
+              if (Number.parseFloat(creator.liveSettlement.replace(/[¥￥,，\s]/g, '')) > 0) {
+                creator.contentType = '直播带货';
+                creator.evidence.contentType = '同周期直播场景存在已展示的直播结算记录。';
+              }
+            }
+            if (!creator.liveSessions && sceneResult.scene.liveSessions && sceneResult.scenePeriod && sceneResult.scenePeriod === creator.period) {
+              creator.liveSessions = sceneResult.scene.liveSessions;
+              creator.evidence.liveSessions = `场景分析（已确认同统计周期）：${sceneResult.evidence['scene.liveSessions']}`;
+            }
+            if (sceneResult.scenePeriod !== creator.period) {
+              creator.issues.push('场景分析单独保存统计周期，不与带货分析跨周期合并。');
+            }
+          } else {
+            creator.scene = null;
+            creator.scenePeriod = null;
+            creator.sceneVerifiedLive = false;
+            creator.issues.push(...(lastScene?.issues || []));
+            creator.issues.push('未读取到明确的场景分析指标，需在原页核实；未猜测图表数值。');
+          }
+        }
+      }
+      if (contact) {
+        const { evidence, ...fields } = contact;
+        Object.assign(creator, fields);
+        Object.assign(creator.evidence, evidence);
+      }
+      return creator;
+    } finally {
+      if (switched && originalTab?.isConnected && originalTab.getAttribute('aria-selected') !== 'true') originalTab.click();
+    }
+  }
+
+  function recognizedListRows() {
+    return Array.from(document.querySelectorAll('tbody tr[data-row-key]')).filter(row => {
+      if (!visible(row) || row.getAttribute('aria-hidden') === 'true' || /measure-row/.test(String(row.className))) return false;
+      const uid = row.getAttribute('data-row-key');
+      return Boolean(uid && Parser.safeProfileUrl(`https://buyin.jinritemai.com/dashboard/servicehall/daren-profile?uid=${encodeURIComponent(uid)}`));
+    });
+  }
+
+  async function advanceVirtualList(task) {
+    if (!isList()) return { advanced: false, end: false, reason: '当前不是已支持的达人列表页，未滚动未知区域。' };
+    const rows = recognizedListRows();
+    if (!rows.length) return { advanced: false, end: false, reason: '未识别到达人数据行，无法确认安全的列表滚动区域。' };
+    const initialIds = new Set(rows.map(row => row.getAttribute('data-row-key')));
+    let scroller = null;
+    for (let ancestor = rows[0].closest('tbody')?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      const overflow = getComputedStyle(ancestor).overflowY;
+      if (/^(?:auto|scroll)$/.test(overflow) && ancestor.clientHeight > 0 && ancestor.scrollHeight > ancestor.clientHeight + 1) {
+        scroller = ancestor;
+        break;
+      }
+    }
+    scroller ||= document.scrollingElement;
+    if (!scroller || !(scroller.clientHeight > 0) || typeof scroller.scrollBy !== 'function') return { advanced: false, end: false, reason: '未找到可确认的达人列表滚动容器，已停止。' };
+    for (let step = 0; step < 3; step++) {
+      if (task && !activeTask(task)) return { advanced: false, end: false, reason: '扫描已停止。' };
+      assertAccessiblePage();
+      scroller.scrollBy({ top: Math.max(1, Math.floor(scroller.clientHeight * 0.8)), behavior: 'instant' });
+      const deadline = Date.now() + 3000;
+      await delay(500);
+      while (Date.now() <= deadline) {
+        if (task && !activeTask(task)) return { advanced: false, end: false, reason: '扫描已停止。' };
+        assertAccessiblePage();
+        if (recognizedListRows().some(row => !initialIds.has(row.getAttribute('data-row-key')))) {
+          return { advanced: true, end: false, reason: '有限滚动后已读取到新的达人数据行。' };
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await delay(Math.min(350, remaining));
+      }
+      if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) {
+        return { advanced: false, end: true, reason: '已到当前达人列表底部，等待后未出现新的达人数据行。' };
+      }
+    }
+    return { advanced: false, end: false, reason: '已有限滚动 3 次，未读取到新达人，也无法确认列表已结束；请检查原页面是否加载完成。' };
+  }
+
+  async function advancePage(task) {
+    assertAccessiblePage();
+    const next = nextPageControl();
+    if (isList() && next.candidateCount === 0) return advanceVirtualList(task);
+    if (next.hasNext !== true) return { advanced: false, reason: next.reason, end: next.hasNext === false };
+    const before = extractList().profileUrls.sort().join('|');
+    if (!before) throw new Error('当前页无可识别达人，不执行分页。');
+    if (task && !activeTask(task)) return { advanced: false, reason: '扫描已停止。', end: false };
+    next.element.click();
+    const changed = await waitFor(() => {
+      const current = extractList();
+      const signature = current.profileUrls.sort().join('|');
+      return signature && signature !== before ? current : null;
+    }, 14000, task);
+    if (!changed) throw new Error('点击下一页后未识别到新达人，已停止扫描；请检查页面是否加载成功。');
+    return { advanced: true, reason: '', end: false };
+  }
+
+  async function gatherPage(task, capacity) {
+    const collected = new Map();
+    let quietPasses = 0;
+    // Bounded scrolling picks up rows already rendered by virtualized lists.
+    for (let pass = 0; pass < 5 && activeTask(task); pass++) {
+      const snapshot = extractList();
+      const previousCount = collected.size;
+      for (const creator of snapshot.creators) {
+        if (!collected.has(creator.id) && collected.size < capacity) collected.set(creator.id, creator);
+      }
+      if (collected.size >= capacity) break;
+      quietPasses = collected.size === previousCount ? quietPasses + 1 : 0;
+      if (quietPasses >= 2) break;
+      window.scrollBy({ top: Math.max(400, window.innerHeight * 0.8), behavior: 'instant' });
+      await delay(450);
+    }
+    return Array.from(collected.values());
+  }
+
+  async function runScan(task, options) {
+    let pages = 0;
+    let discovered = 0;
+    const seen = new Set();
+    try {
+      if (!isList()) throw new Error('请在精选联盟“达人广场”列表页开始扫描；当前地址不是已支持的列表页。');
+      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'running', message: '正在读取当前达人列表…', pages, discovered } });
+      for (let index = 0; index < options.maxPages && activeTask(task); index++) {
+        const pageCreators = await gatherPage(task, options.maxCreators - discovered);
+        if (!activeTask(task)) return;
+        if (!pageCreators.length) throw new Error('未识别到可读取的达人数据行或主页链接，当前列表可能需要适配；未采集任何虚构记录。');
+        const fresh = pageCreators.filter(creator => !seen.has(creator.id)).slice(0, options.maxCreators - discovered);
+        for (const creator of fresh) seen.add(creator.id);
+        discovered += fresh.length;
+        pages++;
+        if (fresh.length) await notify(task, 'CREATOR_BATCH', { creators: fresh, page: pages });
+        await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'running', message: `已读取 ${pages} 页，发现 ${discovered} 位不重复达人。`, pages, discovered } });
+        if (discovered >= options.maxCreators || pages >= options.maxPages || !activeTask(task)) break;
+        const next = await advancePage(task);
+        if (!next.advanced) {
+          if (next.end) break;
+          throw new Error(next.reason || '没有识别到安全的列表分页控件，已停止。');
+        }
+        await delay(650);
+      }
+      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'completed', message: `列表读取完成，共 ${pages} 页、${discovered} 位不重复达人。`, pages, discovered } });
+    } catch (error) {
+      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'error', message: String(error?.message || error), pages, discovered } });
+    } finally {
+      if (state.task === task) state.task = null;
+    }
+  }
+
+  state.listener = (message, _sender, sendResponse) => {
+    if (!message || typeof message.type !== 'string') return false;
+    if (message.type === 'CREATOR_SCAN_V3_START') {
+      if (state.task && !state.task.stopped) {
+        sendResponse({ ok: false, error: '该页面已有扫描任务，请先停止再重新开始。' });
+        return false;
+      }
+      const runId = String(message.runId || '');
+      if (!runId || runId.length > 200) {
+        sendResponse({ ok: false, error: '扫描任务缺少有效 runId。' });
+        return false;
+      }
+      const task = { runId, stopped: false };
+      state.task = task;
+      const options = {
+        maxPages: Math.min(50, Math.max(1, Number.parseInt(message.maxPages, 10) || 1)),
+        maxCreators: Math.min(500, Math.max(1, Number.parseInt(message.maxCreators, 10) || 100)),
+      };
+      sendResponse({ ok: true, runId });
+      void runScan(task, options);
+      return false;
+    }
+    if (message.type === 'CREATOR_SCAN_V3_STOP') {
+      const task = state.task;
+      if (task && (!message.runId || message.runId === task.runId)) {
+        task.stopped = true;
+        state.task = null;
+      }
+      sendResponse({ ok: true, runId: task?.runId || null });
+      return false;
+    }
+    if (message.type === 'CREATOR_EXTRACT_V3_LIST') {
+      try { sendResponse({ ok: true, ...extractList() }); }
+      catch (error) { sendResponse({ ok: false, error: String(error?.message || error) }); }
+      return false;
+    }
+    if (message.type === 'CREATOR_EXTRACT_V3_PROFILE') {
+      extractProfile(message.options || {}).then(creator => sendResponse({ ok: true, creator })).catch(error => sendResponse({ ok: false, error: String(error?.message || error) }));
+      return true;
+    }
+    if (message.type === 'CREATOR_SCAN_V3_NEXT') {
+      advancePage().then(result => sendResponse({ ok: true, ...result })).catch(error => sendResponse({ ok: false, error: String(error?.message || error) }));
+      return true;
+    }
+    return false;
+  };
+  chrome.runtime.onMessage.addListener(state.listener);
+})();

@@ -1,0 +1,12 @@
+{
+  "name": "creator-selection-desk",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "description": "精选联盟达人采集与适配度筛选，Edge 本地扩展",
+  "scripts": {
+    "test": "node --test",
+    "check": "node scripts/check.mjs",
+    "preview": "node scripts/preview.mjs"
+  }
+}

@@ -1,0 +1,254 @@
+import { sanitizeCreator, safeProfileUrl } from './lib/store.js';
+import { sameObservationPeriod } from './lib/scoring.js';
+
+// The service worker orchestrates only user-started, bounded reads on this host.
+const ORIGIN = 'https://buyin.jinritemai.com';
+let mutation = Promise.resolve();
+const serialized = action => {
+  const next = mutation.then(action, action);
+  mutation = next.catch(() => {});
+  return next;
+};
+const isSource = url => { try { return new URL(url).origin === ORIGIN; } catch { return false; } };
+const isDashboard = sender => sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('dashboard.html');
+async function scanState() { return (await chrome.storage.local.get('scan')).scan || {}; }
+async function patchScan(patch, runId, allowedStatuses) {
+  return serialized(async () => {
+    const scan = await scanState();
+    if (runId && scan.runId !== runId) return false;
+    if (allowedStatuses && !allowedStatuses.includes(scan.status)) return false;
+    await chrome.storage.local.set({ scan: { ...scan, ...patch, updatedAt: new Date().toISOString() } });
+    return true;
+  });
+}
+async function mergeCreators(incoming, runId, allowedStatuses) {
+  return serialized(async () => {
+    if (runId) {
+      const scan = await scanState();
+      if (scan.runId !== runId || !allowedStatuses?.includes(scan.status)) return null;
+    }
+    const { creators = [] } = await chrome.storage.local.get('creators');
+    const byId = new Map(creators.map(c => [c.id, c]));
+    let accepted = 0;
+    for (const raw of incoming) {
+      const c = sanitizeCreator(raw);
+      if (!c) continue;
+      const old = byId.get(c.id) || {};
+      // Contact observations are independent of the statistics period. A list
+      // refresh or a later masked view must not erase an already-read contact.
+      const savedContact = !c.wechat && old.wechat ? { wechat: old.wechat, wechatStatus: 'collected', wechatCapturedAt: old.wechatCapturedAt } : {};
+      // A new observation cannot erase earlier evidence with absent fields.
+      // Period mismatches must not produce a synthetic mixed-period row.
+      const samePeriod = sameObservationPeriod(old, c);
+      const base = samePeriod ? old : { id: old.id, name: old.name, category: old.category, profileUrl: old.profileUrl };
+      const sameScenePeriod = sameObservationPeriod(old, c, 'scenePeriod');
+      if (sameScenePeriod) c.scene = { ...old.scene, ...c.scene };
+      const oldEvidence = samePeriod ? { ...old.evidence } : old.evidence?.category ? { category: old.evidence.category } : {};
+      if (!sameScenePeriod) {
+        delete base.scenePeriod; delete base.scene;
+        for (const key of Object.keys(oldEvidence)) if (key === 'scenePeriod' || key.startsWith('scene.')) delete oldEvidence[key];
+      }
+      // Unknown-period observations never inherit older time-dependent metrics.
+      byId.set(c.id, { ...base, ...c, ...savedContact, verified: Boolean(c.verified || (samePeriod && old.verified)), evidence: { ...oldEvidence, ...c.evidence, ...(savedContact.wechat && old.evidence?.wechat ? { wechat: old.evidence.wechat } : {}) }, issues: [...new Set([...(samePeriod ? old.issues || [] : []), ...c.issues])] });
+      accepted++;
+    }
+    await chrome.storage.local.set({ creators: [...byId.values()] });
+    return accepted;
+  });
+}
+async function inject(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!isSource(tab.url)) throw new Error('扫描来源必须是已登录的精选联盟网页');
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['lib/parser.js', 'collector.js'] });
+}
+async function processDetail(tabId, runId) {
+  const claimed = await serialized(async () => {
+    const state = await scanState();
+    if (state.runId !== runId || state.status !== 'enriching' || state.detailTabId !== tabId || state.processing) return false;
+    await chrome.storage.local.set({ scan: { ...state, processing: true } });
+    return true;
+  });
+  if (!claimed) return;
+  try {
+    const state = await scanState(), creator = state.queue?.[0];
+    if (!creator) throw new Error('主页读取队列已失效');
+    await inject(tabId);
+    const response = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_EXTRACT_V3_PROFILE', options: { switchTabs: true, expectedName: creator.name } });
+    if (!response?.ok) throw new Error(response?.error || '主页未返回可读取的达人数据');
+    const detail = response.creator || response.data;
+    if (!detail || detail.id !== creator.id) throw new Error('主页身份与列表不一致，已跳过');
+    const scan = await scanState();
+    if (scan.runId !== runId || scan.status !== 'enriching') return;
+    const matchingPeriod = sameObservationPeriod(creator, detail);
+    const base = matchingPeriod ? creator : { id: creator.id, name: creator.name, category: creator.category, profileUrl: creator.profileUrl };
+    const finalCategory = detail.category || creator.category;
+    const issues = [...(creator.issues || []), ...(detail.issues || [])].filter(issue => !(finalCategory && issue.includes('未读取到明确类目')));
+    const accepted = await mergeCreators([{ ...base, ...detail, verified: true, category: finalCategory, evidence: { ...(matchingPeriod ? creator.evidence : creator.evidence?.category ? { category: creator.evidence.category } : {}), ...detail.evidence }, issues }], runId, ['enriching']);
+    if (accepted === null) return;
+    await chrome.alarms.clear(`creator-timeout:${runId}`);
+    const saved = await patchScan({ queue: scan.queue.slice(1), enriched: (scan.enriched || 0) + 1, detailTabId: null, processing: false, message: `已读取 ${creator.name} 的主页` }, runId, ['enriching']);
+    if (!saved) return;
+    try { await chrome.tabs.remove(tabId); } catch { /* already closed */ }
+    // A new alarm starts each step as its own event, so service-worker suspension
+    // cannot silently drop a long in-memory loop.
+    await chrome.alarms.create(`creator-next:${runId}`, { when: Date.now() + 1500 });
+  } catch (error) {
+    const scan = await scanState();
+    if (scan.runId === runId && scan.status === 'enriching') await patchScan({ status: 'error', errors: (scan.errors || 0) + 1, processing: false, detailTabId: null, message: `主页读取暂停：${error.message}` }, runId);
+    await chrome.alarms.clear(`creator-timeout:${runId}`);
+    try { await chrome.tabs.remove(tabId); } catch { /* already closed */ }
+  }
+}
+
+async function nextDetail(runId) {
+  const scan = await scanState();
+  if (scan.runId !== runId || scan.status !== 'enriching' || scan.detailTabId) return;
+  if (!scan.queue?.length) {
+    await patchScan({ status: 'completed', message: '扫描完成；可按评级筛选，缺少关键资料的达人标为待核实' }, runId);
+    return;
+  }
+  const creator = scan.queue[0], url = safeProfileUrl(creator.profileUrl);
+  if (!url) { await patchScan({ status: 'error', message: '达人主页地址无效，任务已暂停' }, runId); return; }
+  const tab = await chrome.tabs.create({ url, active: false });
+  const current = await scanState();
+  if (current.runId !== runId || current.status !== 'enriching') { await chrome.tabs.remove(tab.id); return; }
+  await patchScan({ detailTabId: tab.id, processing: false }, runId);
+  await chrome.alarms.create(`creator-timeout:${runId}`, { when: Date.now() + 60000 });
+  if ((await chrome.tabs.get(tab.id)).status === 'complete') await processDetail(tab.id, runId);
+}
+
+async function start(options = {}) {
+  const old = await scanState();
+  if (['running', 'enriching'].includes(old.status)) throw new Error('已有扫描任务正在运行，请先停止');
+  const tabId = Number(options.tabId);
+  if (!Number.isInteger(tabId)) throw new Error('请先选择精选联盟来源页面');
+  const tab = await chrome.tabs.get(tabId);
+  if (!isSource(tab.url)) throw new Error('来源页面必须位于精选联盟');
+  const runId = crypto.randomUUID();
+  const maxPages = Math.max(1, Math.min(30, Number(options.maxPages) || 3));
+  const maxCreators = Math.max(1, Math.min(500, Number(options.maxCreators) || 30));
+  await serialized(async () => {
+    if (['running', 'enriching'].includes((await scanState()).status)) throw new Error('已有扫描任务正在运行，请先停止');
+    await chrome.storage.local.set({ scan: { runId, tabId, status: 'running', message: '正在读取来源页面', pages: 0, discovered: 0, enriched: 0, errors: 0, maxPages, maxCreators, details: Boolean(options.details), queue: [], startedAt: new Date().toISOString() } });
+  });
+  try {
+    await inject(tabId);
+    if (new URL(tab.url).pathname.includes('daren-profile')) {
+      const response = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_EXTRACT_V3_PROFILE', options: { switchTabs: true } });
+      if (!response?.ok) throw new Error(response?.error || '当前达人主页无法读取');
+      const accepted = await mergeCreators([{ ...(response.creator || response.data), verified: true }], runId, ['running']);
+      if (accepted === null) return;
+      if (!accepted) throw new Error('未读取到有效达人姓名与身份，当前主页结构需要适配');
+      await patchScan({ status: 'completed', discovered: 1, enriched: 1, message: '已整理当前达人；批量扫描请选达人广场页面' }, runId, ['running']);
+      return;
+    }
+    const state = await scanState();
+    if (state.runId !== runId || state.status !== 'running') return;
+    await chrome.alarms.create(`creator-list-timeout:${runId}`, { when: Date.now() + 45000 });
+    const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_SCAN_V3_START', runId, maxPages, maxCreators });
+    if (!result?.ok) throw new Error(result?.error || '扫描脚本未能启动');
+  } catch (error) {
+    await patchScan({ status: 'error', message: error.message }, runId, ['running']);
+    throw error;
+  }
+}
+
+async function stop() {
+  const scan = await scanState();
+  await patchScan({ status: 'stopped', message: '已停止，已读取的资料仍保留' }, scan.runId);
+  if (scan.tabId) try { await chrome.tabs.sendMessage(scan.tabId, { type: 'CREATOR_SCAN_V3_STOP', runId: scan.runId }); } catch { /* tab closed */ }
+  if (scan.detailTabId) try { await chrome.tabs.remove(scan.detailTabId); } catch { /* tab closed */ }
+  if (scan.runId) { await chrome.alarms.clear(`creator-next:${scan.runId}`); await chrome.alarms.clear(`creator-timeout:${scan.runId}`); await chrome.alarms.clear(`creator-list-timeout:${scan.runId}`); }
+}
+
+async function finishListing(patch, runId) {
+  const scan = await scanState();
+  if (scan.runId !== runId || scan.status !== 'running') return;
+  await chrome.alarms.clear(`creator-list-timeout:${runId}`);
+  if (!scan.details || patch.status !== 'completed' || !scan.queue?.length) {
+    await patchScan(patch, runId, ['running']); return;
+  }
+  if (!(await patchScan({ ...patch, status: 'enriching', detailTabId: null, processing: false, message: '列表已整理，正在逐个读取达人主页' }, runId, ['running']))) return;
+  await nextDetail(runId);
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status !== 'complete') return;
+  scanState().then(scan => {
+    if (scan.status === 'enriching' && scan.detailTabId === tabId) return processDetail(tabId, scan.runId);
+  }).catch(() => {});
+});
+chrome.alarms.onAlarm.addListener(async alarm => {
+  if (alarm.name.startsWith('creator-list-timeout:')) {
+    const runId = alarm.name.slice('creator-list-timeout:'.length);
+    await patchScan({ status: 'error', message: '来源页面长时间未返回新资料，已暂停；已采集内容仍保留' }, runId, ['running']);
+  }
+  if (alarm.name.startsWith('creator-next:')) await nextDetail(alarm.name.slice('creator-next:'.length));
+  if (alarm.name.startsWith('creator-timeout:')) {
+    const runId = alarm.name.slice('creator-timeout:'.length), state = await scanState();
+    if (state.runId !== runId || state.status !== 'enriching') return;
+    await patchScan({ status: 'error', message: '达人主页加载或读取超时，已保留已采集资料', processing: false }, runId);
+    if (state.detailTabId) try { await chrome.tabs.remove(state.detailTabId); } catch { /* closed */ }
+  }
+});
+
+chrome.action.onClicked.addListener(async tab => {
+  if (isSource(tab?.url)) await chrome.storage.local.set({ sourceTabId: tab.id });
+  const url = chrome.runtime.getURL('dashboard.html');
+  const existing = await chrome.tabs.query({ url });
+  if (existing[0]) await chrome.tabs.update(existing[0].id, { active: true });
+  else await chrome.tabs.create({ url });
+});
+chrome.tabs.onRemoved.addListener(async tabId => {
+  const scan = await scanState();
+  if (scan.tabId === tabId && ['running', 'enriching'].includes(scan.status)) await stop();
+});
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (!message || typeof message.type !== 'string') return;
+  const run = async () => {
+    if (['CREATOR_START', 'CREATOR_STOP', 'CREATOR_IMPORT'].includes(message.type)) {
+      if (!isDashboard(sender)) throw new Error('仅允许筛选台发起任务');
+      if (message.type === 'CREATOR_STOP') { await stop(); return {}; }
+      if (message.type === 'CREATOR_IMPORT') {
+        if (!Array.isArray(message.creators) || message.creators.length > 5000) throw new Error('单次导入须为不超过 5000 条的达人数组');
+        return { accepted: await mergeCreators(message.creators) };
+      }
+      await start(message.options);
+      return {};
+    }
+    const state = await scanState();
+    if (!isSource(sender.url) || sender.tab?.id !== state.tabId || message.runId !== state.runId || state.status !== 'running') return {};
+    if (['CREATOR_BATCH', 'CREATOR_SCAN_PROGRESS'].includes(message.type)) await chrome.alarms.create(`creator-list-timeout:${state.runId}`, { when: Date.now() + 45000 });
+    if (message.type === 'CREATOR_BATCH') {
+      const incoming = Array.isArray(message.creators) ? message.creators.slice(0, state.maxCreators) : [];
+      const accepted = await mergeCreators(incoming, message.runId, ['running']);
+      if (accepted === null) return {};
+      if (incoming.length && !accepted) {
+        await patchScan({ status: 'error', message: '发现主页链接，但未识别出有效达人姓名和身份；当前列表结构需要适配，未保存空记录' }, message.runId, ['running']);
+        throw new Error('列表资料无法可靠识别，任务已暂停');
+      }
+      await serialized(async () => {
+        const latest = await scanState();
+        if (latest.runId !== message.runId || latest.status !== 'running') return;
+        const queue = new Map((latest.queue || []).map(c => [c.id, c]));
+        for (const raw of incoming) { const item = sanitizeCreator(raw); if (item && queue.size < latest.maxCreators) queue.set(item.id, item); }
+        await chrome.storage.local.set({ scan: { ...latest, queue: [...queue.values()], discovered: queue.size, pages: Number(message.page) || latest.pages } });
+      });
+    }
+    if (message.type === 'CREATOR_SCAN_PROGRESS') {
+      const raw = message.patch || {};
+      const patch = {};
+      if (['running', 'completed', 'error', 'stopped'].includes(raw.status)) patch.status = raw.status;
+      if (typeof raw.message === 'string') patch.message = raw.message.slice(0, 1000);
+      if (Number.isInteger(raw.pages)) patch.pages = raw.pages;
+      // Keep the message channel alive while the bounded enrichment loop runs.
+      if (patch.status === 'completed') await finishListing(patch, message.runId);
+      else await patchScan(patch, message.runId, ['running']);
+    }
+    return {};
+  };
+  run().then(value => reply({ ok: true, ...value })).catch(error => {
+    reply({ ok: false, error: error.message });
+  });
+  return true;
+});

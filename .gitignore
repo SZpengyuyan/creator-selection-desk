@@ -1,0 +1,9 @@
+node_modules/
+*.log
+.env
+.env.*
+!.env.example
+*.csv
+达人库备份-*.json
+达人筛选-*.json
+coverage/

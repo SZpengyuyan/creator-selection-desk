@@ -1,0 +1,540 @@
+import { loadState, saveConfig, saveCreators, subscribe, runtimeAvailable, getSourceTabs, startScan, stopScan, sanitizeCreator, safeProfileUrl } from './lib/store.js';
+import { DEFAULT_CONFIG, scoreCreator, parseRange, getLiveSettlement } from './lib/scoring.js';
+
+const $ = id => document.getElementById(id);
+const weightLabels = { category: '类目匹配', price: '价格适配', settlement: '直播结算范围', skincare: '护肤商品样本', scene: '场景相对表现', liveShare: '直播结算占比', gpm: '直播 GPM', liveSessions: '直播活跃度' };
+const numberFields = ['productPrice', 'priceMin', 'priceMax', 'minSettlement', 'maxSettlement', 'minLiveSessions', 'minLiveShare', 'minGpm'];
+const PAGE_SIZE = 20;
+const view = { demo: false, filters: { query: '', grade: '', category: '', coverage: '', period: '' }, sort: { key: 'score', direction: 'desc' }, page: 0, selected: new Set(), visible: new Set(), rows: [] };
+let state = { creators: [], config: structuredClone(DEFAULT_CONFIG), scan: { status: 'idle' } };
+let toastTimer;
+let reloadSequence = 0;
+
+const DEMO_CONFIG = { ...structuredClone(DEFAULT_CONFIG), configured: true, category: '个护家清', productPrice: 99, priceMin: null, priceMax: null, minSettlement: 100000, maxSettlement: 1000000, minLiveShare: null, minGpm: null, minLiveSessions: null };
+let demoConfig = structuredClone(DEMO_CONFIG);
+const DEMO_CREATORS = [
+  { name: '清禾生活研究室', category: '个护家清 / 个人护理', followers: '8.6万', settlement: '25万–50万', avgPrice: '49.9', liveShare: '92%', gpm: '250–500', liveSessions: '22', location: '浙江·杭州' },
+  { name: '小满好物日记', category: '个护家清 / 家庭清洁', followers: '3.2万', settlement: '10万–25万', avgPrice: '35.8', liveShare: '88%', gpm: '100–250', liveSessions: '18', location: '江苏·苏州' },
+  { name: '知夏的品质生活', category: '个护家清 / 个人护理', followers: '12.1万', settlement: '50万–75万', avgPrice: '89', liveShare: '95%', gpm: '250–500', liveSessions: '26', location: '广东·广州' },
+  { name: '轻简好物分享', category: '个护家清', followers: '1.8万', settlement: '10万–25万', avgPrice: '29.9', liveShare: '73%', gpm: '100–250', liveSessions: '9', location: '湖北·武汉' },
+  { name: '晚风选物', category: '个护家清 / 个人护理', followers: '4.5万', settlement: '5万–10万', avgPrice: '59', liveShare: '81%', gpm: '50–100', liveSessions: '15', location: '四川·成都' },
+  { name: '木木生活清单', category: '个护家清', followers: '6.7万', settlement: '25万–50万', avgPrice: '39.9', liveShare: '90%', gpm: '', liveSessions: '', location: '福建·厦门' },
+  { name: '橙子的家居角', category: '智能家居 / 家居用品', followers: '9.3万', settlement: '25万–50万', avgPrice: '79', liveShare: '85%', gpm: '100–250', liveSessions: '20', location: '浙江·宁波' },
+  { name: '四季生活好物', category: '个护家清', followers: '2.9万', settlement: '10万–25万', avgPrice: '19.9', liveShare: '82%', gpm: '100–250', liveSessions: '12', location: '山东·青岛' },
+  { name: '向晚认真选', category: '个护家清 / 个人护理', followers: '5.1万', settlement: '10万–25万', avgPrice: '45', liveShare: '70%', gpm: '100–250', liveSessions: '10', location: '湖南·长沙' },
+  { name: '日常好物放映室', category: '', followers: '7.4万', settlement: '25万–50万', avgPrice: '68', liveShare: '94%', gpm: '100–250', liveSessions: '19', location: '上海' }
+].map((item, index) => ({ ...item, id: `demo-${String(index + 1).padStart(3, '0')}`, profileUrl: `https://buyin.jinritemai.com/dashboard/servicehall/daren-profile?uid=demo-${index + 1}`, contentType: '直播', period: '演示·近30天', scenePeriod: '演示·近30天', skincareHits: [12, 8, 14, 9, 6, null, 0, 7, 11, 10][index], productSampleSize: index === 5 ? null : 15, productTotal: 100 + index * 13, scene: index === 5 ? {} : { viewers: `${[62, 43, 91, 30, 27, 0, 65, 24, 51, 48][index]}万`, avgOnline: String([415, 280, 760, 135, 170, 0, 340, 145, 390, 320][index]), avgWatchDuration: `${[98, 76, 128, 61, 70, 0, 85, 58, 95, 89][index]}秒`, conversionRate: `${[4.2, 2.8, 5.1, 2.1, 2.7, 0, 3.3, 1.8, 3.8, 3.4][index]}%`, gpm: item.gpm }, capturedAt: '', verified: true, evidence: { 数据说明: '虚构示例，仅用于展示表格与评分功能，不代表真实达人。' }, issues: index === 5 ? ['示例：护肤商品样本和场景指标尚未采集'] : [] }));
+
+const columns = [
+  { key: 'name', label: '达人', fixed: true },
+  { key: 'wechat', label: '微信号', fixed: true },
+  { key: 'score', label: '适配度 / 评级', fixed: true },
+  { key: 'category', label: '主推类目', default: true },
+  { key: 'avgPrice', label: '平均件单价', default: true, numeric: true },
+  { key: 'liveSettlement', label: '直播结算总额', default: true, numeric: true },
+  { key: 'skincare', label: '护肤商品样本', default: true },
+  { key: 'sceneAvgOnline', label: '场景 · 场均在线', default: true, numeric: true },
+  { key: 'sceneConversion', label: '场景 · 成交转化率', default: true, numeric: true },
+  { key: 'sceneWatch', label: '场景 · 停留时长', default: false },
+  { key: 'sceneViewers', label: '场景 · 看播人数', default: false, numeric: true },
+  { key: 'scenePeriod', label: '场景统计周期', default: false },
+  { key: 'settlement', label: '全部带货结算额', default: false, numeric: true },
+  { key: 'liveShare', label: '直播结算占比', default: true, numeric: true },
+  { key: 'gpm', label: '直播 GPM', default: true, numeric: true },
+  { key: 'liveSessions', label: '直播场次', default: true, numeric: true },
+  { key: 'followers', label: '粉丝数', default: false, numeric: true },
+  { key: 'contentType', label: '带货方式', default: false },
+  { key: 'coverage', label: '评分资料覆盖率', default: true },
+  { key: 'period', label: '统计周期', default: true },
+  { key: 'capturedAt', label: '采集时间', default: false },
+  { key: 'source', label: '来源', fixed: true }
+];
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+function text(id, value) { $(id).textContent = value; }
+function showError(id, error) { text(id, error?.message || String(error)); $(id).hidden = false; }
+function toast(message) {
+  clearTimeout(toastTimer);
+  text('toast', message);
+  $('toast').hidden = false;
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4200);
+}
+function config() { return view.demo ? demoConfig : state.config; }
+function sourceCreators() { return view.demo ? DEMO_CREATORS : state.creators; }
+function gradeClass(grade) { return ['S', 'A', 'B', 'C'].includes(grade) ? `grade-${grade}` : grade === '不符合' ? 'grade-fail' : 'grade-pending'; }
+function gradeBadge(grade) { return el('span', `grade-badge ${gradeClass(grade)}`, grade); }
+function displayValue(value) { return value === undefined || value === null || value === '' ? '—' : String(value); }
+const wechatStatusLabels = { not_collected: '未采集', unavailable: '暂无微信', masked: '未能展开', restricted: '平台限制查看', failed: '读取失败' };
+function wechatValue(creator) { return typeof creator.wechat === 'string' ? creator.wechat.trim() : ''; }
+function wechatStatusLabel(creator) { return wechatValue(creator) ? '已读取' : wechatStatusLabels[creator.wechatStatus] || '未采集'; }
+function wechatControl(creator) {
+  const value = wechatValue(creator), container = el('div', 'wechat-cell');
+  if (!value) { container.append(el('span', 'wechat-status', wechatStatusLabel(creator))); return container; }
+  const label = el('span', 'wechat-value', value), button = el('button', 'wechat-copy', '复制');
+  label.title = value; button.type = 'button'; button.setAttribute('aria-label', `复制${creator.name}的微信号`);
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('当前浏览器无法访问剪贴板');
+      await navigator.clipboard.writeText(value);
+      toast('微信号已复制。');
+    } catch {
+      toast('复制失败，请选中微信号后手动复制。');
+    } finally { button.disabled = false; }
+  });
+  container.append(label, button); return container;
+}
+function numberLabel(value) { return Number(value || 0).toLocaleString('zh-CN'); }
+function formatDate(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
+}
+function absoluteDate(value) {
+  if (!value) return '未记录';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '未记录' : new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short', hour12: false }).format(date);
+}
+function metricValue(creator, key) {
+  const sceneKeys = { sceneAvgOnline: 'avgOnline', sceneConversion: 'conversionRate', sceneWatch: 'avgWatchDuration', sceneViewers: 'viewers' };
+  if (sceneKeys[key]) return creator.scene?.[sceneKeys[key]];
+  return creator[key];
+}
+function compactMoney(value) {
+  if (!Number.isFinite(value)) return '不限';
+  return value >= 10000 ? `${Number((value / 10000).toFixed(2))}万` : Math.round(value).toLocaleString('zh-CN');
+}
+function liveSettlementLabel(creator) {
+  if (creator.liveSettlement) return creator.liveSettlement;
+  const range = getLiveSettlement(creator);
+  return range ? `${compactMoney(range.min)}–${compactMoney(range.max)}（推算）` : '—';
+}
+function activateDialog(id) { if (!$(id).open) $(id).showModal(); }
+function visibleColumns() { return columns.filter(column => column.fixed || view.visible.has(column.key)); }
+function isRunning() { return ['running', 'starting', 'scanning', 'enriching', 'stopping'].includes(state.scan?.status); }
+function safeSource(raw) {
+  try { const url = new URL(raw); return url.origin === 'https://buyin.jinritemai.com' ? url.href : null; } catch { return null; }
+}
+
+function buildColumnMenu() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('creator-desk-columns') || 'null');
+    view.visible = new Set(Array.isArray(saved) ? saved.filter(key => columns.some(column => column.key === key)) : columns.filter(column => column.default).map(column => column.key));
+  } catch { view.visible = new Set(columns.filter(column => column.default).map(column => column.key)); }
+  const fragment = document.createDocumentFragment();
+  for (const column of columns.filter(column => !column.fixed)) {
+    const label = el('label');
+    const input = el('input');
+    input.type = 'checkbox'; input.checked = view.visible.has(column.key);
+    input.addEventListener('change', () => {
+      if (input.checked) view.visible.add(column.key); else view.visible.delete(column.key);
+      try { localStorage.setItem('creator-desk-columns', JSON.stringify([...view.visible])); } catch { /* Column preferences are optional. */ }
+      renderTable();
+    });
+    label.append(input, document.createTextNode(column.label)); fragment.append(label);
+  }
+  $('column-options').replaceChildren(fragment);
+}
+function updateSelect(id, values, firstLabel) {
+  const select = $(id), selected = select.value;
+  const options = [new Option(firstLabel, '')];
+  for (const value of values) options.push(new Option(value === '__missing__' ? '未记录周期' : value, value));
+  select.replaceChildren(...options);
+  select.value = values.includes(selected) ? selected : '';
+}
+function scoreRows() { const cohort = sourceCreators(); return cohort.map(creator => ({ creator, result: scoreCreator(creator, config(), cohort) })); }
+function filteredRows(rows) {
+  const f = view.filters, query = f.query.trim().toLocaleLowerCase();
+  return rows.filter(({ creator: c, result: r }) => {
+    if (query && ![c.name, wechatValue(c), c.category].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)) return false;
+    if (f.grade && r.grade !== f.grade) return false;
+    if (f.category && c.category !== f.category) return false;
+    if (f.coverage === 'complete' && (r.coverage < 100 || r.grade === '待配置')) return false;
+    if (f.coverage === 'incomplete' && r.coverage >= 100 && r.grade !== '待配置') return false;
+    if (f.period && (c.period || '__missing__') !== f.period) return false;
+    return true;
+  });
+}
+function compareRows(a, b) {
+  const key = view.sort.key;
+  let av, bv;
+  if (key === 'score' || key === 'coverage') { av = a.result[key]; bv = b.result[key]; }
+  else if (key === 'liveSettlement') { av = getLiveSettlement(a.creator)?.min; bv = getLiveSettlement(b.creator)?.min; }
+  else if (key === 'skincare') { av = a.creator.productSampleSize ? a.creator.skincareHits / a.creator.productSampleSize : null; bv = b.creator.productSampleSize ? b.creator.skincareHits / b.creator.productSampleSize : null; }
+  else if (columns.find(column => column.key === key)?.numeric) { av = parseRange(metricValue(a.creator, key))?.min; bv = parseRange(metricValue(b.creator, key))?.min; }
+  else if (key === 'capturedAt') { av = Date.parse(a.creator.capturedAt); bv = Date.parse(b.creator.capturedAt); }
+  else { av = a.creator[key]; bv = b.creator[key]; }
+  const emptyA = av === null || av === undefined || av === '' || (typeof av === 'number' && !Number.isFinite(av));
+  const emptyB = bv === null || bv === undefined || bv === '' || (typeof bv === 'number' && !Number.isFinite(bv));
+  if (emptyA !== emptyB) return emptyA ? 1 : -1;
+  const direction = view.sort.direction === 'asc' ? 1 : -1;
+  return direction * (typeof av === 'number' && typeof bv === 'number' ? av - bv : String(av ?? '').localeCompare(String(bv ?? ''), 'zh-CN', { numeric: true }));
+}
+
+function render() {
+  const rows = scoreRows();
+  const chosenConfig = config();
+  updateSelect('filter-category', [...new Set(rows.map(row => row.creator.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')), '全部类目');
+  updateSelect('filter-period', [...new Set(rows.map(row => row.creator.period || '__missing__'))].sort(), '全部统计周期');
+  view.filters.category = $('filter-category').value; view.filters.period = $('filter-period').value;
+  text('nav-count', numberLabel(rows.length)); text('metric-total', numberLabel(rows.length));
+  text('metric-high', numberLabel(rows.filter(row => ['S', 'A'].includes(row.result.grade)).length));
+  text('metric-pending', numberLabel(rows.filter(row => row.result.grade === '待核实').length));
+  text('mode-label', view.demo ? '演示数据 · 独立预览' : '本机数据');
+  text('demo-toggle', view.demo ? '返回真实数据' : '查看演示');
+  $('demo-banner').hidden = !view.demo;
+  $('open-scan').disabled = view.demo; $('empty-scan').disabled = view.demo;
+  $('import-json').disabled = view.demo; $('export-json').disabled = view.demo;
+  const configured = chosenConfig.configured && chosenConfig.category;
+  text('rules-status', configured ? '已配置' : '未设置');
+  $('rules-status').className = `badge ${configured ? 'badge-success' : 'badge-neutral'}`;
+  text('rules-category', configured ? chosenConfig.category : '先定义你的目标达人');
+  const price = chosenConfig.productPrice ? `商品 ¥${chosenConfig.productPrice}` : '售价未设置';
+  const settlement = `直播结算 ${compactMoney(chosenConfig.minSettlement || 0)}–${compactMoney(chosenConfig.maxSettlement ?? Infinity)}`;
+  text('rules-description', configured ? `${price} · ${settlement}${view.demo ? ' · 演示规则' : ''}` : '设置类目、价格带与数据门槛后生成适配评级。');
+  renderScan(); renderTable(rows);
+}
+function renderTable(scoredRows = scoreRows()) {
+  const rows = filteredRows(scoredRows).sort(compareRows);
+  view.rows = rows;
+  const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  view.page = Math.min(view.page, pageCount - 1);
+  const pageRows = rows.slice(view.page * PAGE_SIZE, (view.page + 1) * PAGE_SIZE);
+  const currentColumns = visibleColumns();
+  const header = el('tr'), selectHeader = el('th');
+  const selectAll = el('input'); selectAll.type = 'checkbox'; selectAll.setAttribute('aria-label', '选择当前页所有达人');
+  const selectedCount = pageRows.filter(row => view.selected.has(row.creator.id)).length;
+  selectAll.checked = pageRows.length > 0 && selectedCount === pageRows.length;
+  selectAll.indeterminate = selectedCount > 0 && selectedCount < pageRows.length;
+  selectAll.disabled = pageRows.length === 0;
+  selectAll.addEventListener('change', () => { for (const row of pageRows) { if (selectAll.checked) view.selected.add(row.creator.id); else view.selected.delete(row.creator.id); } renderTable(); });
+  selectHeader.append(selectAll); header.append(selectHeader);
+  for (const column of currentColumns) {
+    const th = el('th', column.key === 'name' ? 'name-col' : '');
+    if (column.key === 'source') th.textContent = column.label;
+    else {
+      th.classList.add('sortable');
+      const current = column.key === view.sort.key;
+      th.setAttribute('aria-sort', current ? view.sort.direction === 'asc' ? 'ascending' : 'descending' : 'none');
+      const button = el('button', `sort-button${current ? ' current' : ''}`); button.type = 'button';
+      button.append(document.createTextNode(column.label), el('span', 'sort-indicator', current ? view.sort.direction === 'asc' ? '↑' : '↓' : '↕'));
+      button.addEventListener('click', () => { view.sort = { key: column.key, direction: current && view.sort.direction === 'desc' ? 'asc' : 'desc' }; view.page = 0; renderTable(); });
+      th.append(button);
+    }
+    header.append(th);
+  }
+  $('table-head').replaceChildren(header);
+  const body = document.createDocumentFragment();
+  for (const row of pageRows) {
+    const { creator, result } = row;
+    const tr = el('tr', view.selected.has(creator.id) ? 'selected' : '');
+    const selection = el('td'), check = el('input'); check.type = 'checkbox'; check.checked = view.selected.has(creator.id); check.setAttribute('aria-label', `选择${creator.name}`);
+    check.addEventListener('change', () => { if (check.checked) view.selected.add(creator.id); else view.selected.delete(creator.id); renderTable(); }); selection.append(check); tr.append(selection);
+    for (const column of currentColumns) {
+      const cell = el('td', column.key === 'name' ? 'name-col' : '');
+      if (column.key === 'name') {
+        const identity = el('div', 'creator-identity'), details = el('div'), name = el('button', 'creator-name', creator.name);
+        name.type = 'button'; name.title = creator.name; name.addEventListener('click', () => openDetail(row));
+        const metadata = el('span', 'creator-meta', view.demo ? '演示达人 · 虚构示例' : [creator.location, creator.contentType].filter(Boolean).join(' · ') || '精选联盟达人');
+        details.append(name, metadata); identity.append(el('span', 'creator-avatar', [...creator.name].slice(0, 1).join('')), details); cell.append(identity);
+      } else if (column.key === 'wechat') {
+        cell.classList.add('wechat-column'); cell.append(wechatControl(creator));
+      } else if (column.key === 'score') {
+        const value = el('div', 'score-cell');
+        value.append(el('span', 'score-number', result.score === null ? '—' : result.score), gradeBadge(result.grade));
+        cell.append(value); cell.title = result.reasons.join('；');
+      } else if (column.key === 'liveSettlement') {
+        cell.textContent = liveSettlementLabel(creator);
+        if (!creator.liveSettlement && getLiveSettlement(creator)) cell.title = '由同周期全部带货结算额 × 直播结算占比推算，保留上下限；不等同页面直接提供的直播结算额。';
+      } else if (column.key === 'skincare') {
+        const sample = Number(creator.productSampleSize), hits = creator.skincareHits;
+        if (sample > 0 && hits !== null && hits !== undefined) { cell.textContent = `${hits} / ${sample}`; cell.append(el('span', 'metric-secondary', `仅已读样本${creator.productTotal ? ` · 共${creator.productTotal}件` : ''}`)); cell.title = '已读商品中的护肤关键词命中数量，不代表完整历史。'; }
+        else cell.append(el('span', 'missing-value', '待采集'));
+      } else if (column.key === 'coverage') {
+        const value = el('div', 'coverage-cell'), track = el('span', 'coverage-track'), fill = el('span');
+        fill.style.width = `${Math.max(0, Math.min(100, result.coverage))}%`; track.append(fill);
+        value.append(track, document.createTextNode(result.grade === '待配置' ? '待配置' : `${result.coverage}%`)); cell.append(value);
+        cell.title = result.missing.length ? `待核实：${result.missing.join('、')}` : '评分所需数据完整';
+      } else if (column.key === 'source') {
+        const url = view.demo ? null : safeProfileUrl(creator.profileUrl);
+        if (url) { const link = el('a', 'row-link', '查看主页'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; cell.append(link); }
+        else cell.append(el('span', 'missing-value', view.demo ? '演示示例' : '来源缺失'));
+      } else if (column.key === 'capturedAt') { cell.textContent = formatDate(creator.capturedAt); cell.title = absoluteDate(creator.capturedAt); }
+      else {
+        cell.textContent = displayValue(metricValue(creator, column.key));
+        if (!metricValue(creator, column.key)) cell.classList.add('missing-value');
+        if (column.key === 'avgPrice' && creator.avgPrice) cell.textContent = /^[¥￥]/.test(creator.avgPrice) ? creator.avgPrice : `¥ ${creator.avgPrice}`;
+        cell.title = displayValue(metricValue(creator, column.key));
+      }
+      tr.append(cell);
+    }
+    body.append(tr);
+  }
+  $('table-body').replaceChildren(body);
+  $('creator-table').hidden = rows.length === 0;
+  $('empty-state').hidden = rows.length > 0;
+  const hasSource = scoredRows.length > 0;
+  text('empty-title', hasSource ? '没有符合当前筛选的达人' : '从第一批合适的达人开始');
+  text('empty-description', hasSource ? '调整评级、类目或统计周期，查看更多已收录的达人。' : '先设置选人条件，再从已登录的精选联盟页面扫描达人。采集结果会自动整理在这里。');
+  $('empty-actions').hidden = hasSource;
+  text('result-count', `${numberLabel(rows.length)} 位达人${hasSource && rows.length !== scoredRows.length ? ` / 共 ${numberLabel(scoredRows.length)} 位` : ''}`);
+  const anyFilter = Object.values(view.filters).some(Boolean);
+  $('reset-filters').hidden = !anyFilter;
+  const selected = sourceCreators().filter(c => view.selected.has(c.id)).length;
+  $('selection-bar').hidden = selected === 0; text('selection-count', `已选 ${selected} 位达人`);
+  text('page-description', `${rows.length ? view.page * PAGE_SIZE + 1 : 0}–${Math.min((view.page + 1) * PAGE_SIZE, rows.length)} / ${numberLabel(rows.length)}`);
+  $('previous-page').disabled = view.page === 0; $('next-page').disabled = view.page >= pageCount - 1;
+  $('export-csv').disabled = rows.length === 0 && selected === 0;
+}
+
+const scanStatusLabels = { idle: '尚未开始扫描', starting: '准备扫描', running: '正在扫描', scanning: '正在扫描', enriching: '正在补充达人详情', stopping: '正在停止', stopped: '扫描已停止', paused: '扫描已暂停', completed: '扫描完成', complete: '扫描完成', done: '扫描完成', error: '扫描遇到问题', interrupted: '扫描已中断' };
+function renderScan() {
+  const scan = state.scan || {}, active = isRunning(), status = scanStatusLabels[scan.status] || '扫描记录';
+  $('scan-summary').hidden = view.demo || !scan.status || scan.status === 'idle';
+  text('scan-status-text', status); text('scan-message', scan.message || '');
+  $('scan-dot').classList.toggle('active', active);
+  text('scan-panel-status', status); text('scan-panel-badge', active ? '进行中' : scan.status === 'idle' ? '待开始' : '已结束');
+  $('scan-panel-badge').className = `badge ${active ? 'badge-success' : 'badge-neutral'}`;
+  text('scan-panel-message', scan.message || '扫描结果会按达人去重，自动更新到候选库。');
+  const stats = [['已扫描批次', scan.pages ?? 0], ['已发现达人', scan.discovered ?? 0], ['已读取详情', scan.enriched ?? 0]];
+  $('scan-stats').replaceChildren(...stats.map(([label, value]) => { const item = el('div'); item.append(el('dt', '', label), el('dd', '', numberLabel(value))); return item; }));
+  const issues = Array.isArray(scan.issues) ? scan.issues : [];
+  $('scan-issues').hidden = issues.length === 0;
+  $('scan-issue-list').replaceChildren(...issues.slice(-20).map(issue => el('li', '', String(issue))));
+  $('stop-scan').disabled = !active || view.demo;
+  $('start-scan').disabled = active || view.demo || !runtimeAvailable() || !$('source-tab').value;
+  $('source-tab').disabled = active; $('refresh-tabs').disabled = active || !runtimeAvailable();
+}
+async function refreshSourceTabs() {
+  const select = $('source-tab'), previous = select.value;
+  try {
+    const tabs = await getSourceTabs();
+    select.replaceChildren(new Option(tabs.length ? '选择已打开的精选联盟页面' : '未找到精选联盟页面，请先打开达人广场', ''), ...tabs.map(tab => new Option(tab.title || '精选联盟', String(tab.id))));
+    if (tabs.some(tab => String(tab.id) === previous)) select.value = previous;
+    else if (tabs.length) select.value = String((tabs.find(tab => /daren-square/.test(tab.url || '')) || tabs[0]).id);
+    renderScan();
+  } catch (error) { showError('scan-error', error); }
+}
+async function openScan() {
+  if (view.demo) return toast('请先返回真实数据，再开始扫描。');
+  $('scan-error').hidden = true;
+  $('scan-environment').hidden = runtimeAvailable();
+  text('scan-environment', '当前为普通网页预览。请在 Edge 加载扩展后扫描；此处可先查看表格和评分演示。');
+  activateDialog('scan-dialog'); renderScan(); await refreshSourceTabs();
+}
+
+function buildWeightFields() {
+  const items = Object.entries(weightLabels).map(([key, label]) => {
+    const field = el('label', 'field weight-field', label), wrap = el('div'), input = el('input');
+    input.type = 'number'; input.name = `weight-${key}`; input.min = '0'; input.max = '100'; input.step = '1'; input.required = true;
+    wrap.append(input, el('span', '', '权重')); field.append(wrap); return field;
+  });
+  $('weight-fields').replaceChildren(...items);
+}
+function completeBusinessFields() {
+  const form = $('rules-form');
+  const makeField = (name, label, placeholder, min = '0') => {
+    const field = el('label', 'field', label), input = el('input');
+    input.name = name; input.type = 'number'; input.min = min; input.step = name === 'productPrice' ? '0.01' : '1'; input.placeholder = placeholder;
+    field.append(input); return field;
+  };
+  const productGrid = el('div', 'form-grid');
+  productGrid.append(makeField('productPrice', '商品售价（元）', '例如：99', '0.01'), el('p', 'field-help', '按商品售价与达人直播平均件单价的接近程度评分。下方价格带为可选硬门槛，留空即可。'));
+  const productSection = form.querySelector('fieldset');
+  productSection.insertBefore(productGrid, productSection.querySelectorAll('.form-grid')[1]);
+  const thresholdGrid = form.elements.minSettlement.closest('.form-grid');
+  form.elements.minSettlement.closest('label').firstChild.textContent = '最低直播结算总额（元）';
+  const maximum = makeField('maxSettlement', '最高直播结算总额（元）', '不限');
+  thresholdGrid.insertBefore(maximum, form.elements.minLiveSessions.closest('label'));
+  const help = form.elements.minSettlement.closest('fieldset').querySelector('.field-help');
+  help.textContent = '直播结算优先使用页面原值；只有同周期总额和直播占比齐全时才推算区间。10万–100万为当前业务范围，可随时调整。';
+  const explanation = document.querySelector('.rule-explanation p');
+  explanation.textContent = '100分由启用项目的权重计算：S ≥ 85，A ≥ 70，B ≥ 55，C < 55。护肤经历按已读商品样本评分，不代表完整历史；场景表现比较同批、同周期达人（至少3位、2项共同指标）。缺失或不确定标为“待核实”，硬门槛未满足标为“不符合”。';
+  text('table-footnote', '评分辅助选人；护肤数据仅表示已读样本，场景分仅表示本批同周期相对表现。');
+  text('empty-title', '开始寻找适合 99 元护肤品的达人');
+  document.querySelector('.data-note').textContent = '评分基于可修改的选人规则。护肤历史保留样本规模，场景表现需同周期比较；缺失数据不会被推测补全，评级不代表成交承诺。';
+  $('filter-coverage').setAttribute('aria-label', '评分资料覆盖率');
+  $('filter-coverage').options[0].textContent = '全部资料覆盖率';
+  $('filter-coverage').options[1].textContent = '评分资料齐全';
+  $('filter-coverage').options[2].textContent = '评分资料待补充';
+}
+function openRules() {
+  const form = $('rules-form'), selected = config();
+  form.elements.category.value = selected.category || '';
+  form.elements.contentType.value = selected.contentType || '不限';
+  for (const key of numberFields) form.elements[key].value = selected[key] ?? '';
+  for (const key of Object.keys(weightLabels)) form.elements[`weight-${key}`].value = selected.weights[key];
+  $('rules-error').hidden = true; activateDialog('rules-dialog');
+}
+async function submitRules(event) {
+  event.preventDefault();
+  const form = $('rules-form');
+  if (!form.reportValidity()) return;
+  try {
+    const next = { ...config(), version: 1, configured: true, category: form.elements.category.value.trim(), contentType: form.elements.contentType.value, weights: {} };
+    for (const key of numberFields) next[key] = form.elements[key].value === '' ? null : Number(form.elements[key].value);
+    for (const key of Object.keys(weightLabels)) next.weights[key] = Number(form.elements[`weight-${key}`].value);
+    if (!next.category) throw new Error('请填写目标商品类目。');
+    if (next.priceMin !== null && next.priceMax !== null && next.priceMin > next.priceMax) throw new Error('最低件单价不能大于最高件单价。');
+    if (next.minSettlement !== null && next.maxSettlement !== null && next.minSettlement > next.maxSettlement) throw new Error('最低直播结算额不能高于最高直播结算额。');
+    if (Object.values(next.weights).every(value => value === 0)) throw new Error('请至少为一项评分维度设置大于 0 的权重。');
+    scoreCreator({}, next);
+    if (view.demo) demoConfig = next; else { await saveConfig(next); state.config = next; }
+    $('rules-dialog').close(); view.page = 0; render(); toast(view.demo ? '演示规则已更新，未修改真实数据。' : '评分规则已保存，全部达人已重新评分。');
+  } catch (error) { showError('rules-error', error); }
+}
+
+function addFields(container, data) {
+  const list = el('dl', 'detail-fields');
+  for (const [label, value] of data) { const item = el('div'); item.append(el('dt', '', label), el('dd', '', displayValue(value))); list.append(item); }
+  container.append(list);
+}
+function detailSection(label) { const section = el('section', 'detail-section'); section.append(el('h3', '', label)); return section; }
+function openDetail({ creator: c, result: r }) {
+  text('detail-name', c.name); text('detail-subtitle', view.demo ? '演示达人 · 虚构示例' : [c.location, c.contentType].filter(Boolean).join(' · ') || '精选联盟达人资料');
+  const body = document.createDocumentFragment(), score = el('div', 'detail-score'), scoreValue = el('div', 'big-score'), description = el('div');
+  scoreValue.append(el('strong', '', r.score === null ? '—' : r.score), gradeBadge(r.grade));
+  description.append(el('small', '', '评分资料覆盖率'), el('p', '', r.grade === '待配置' ? '请先设置评分规则' : `${r.coverage}% · ${r.missing.length ? '仍有待核实项目' : '已核实启用项目'}`));
+  score.append(scoreValue, description); body.append(score);
+  const contact = detailSection('微信号');
+  contact.append(wechatControl(c)); body.append(contact);
+  const summary = detailSection('带货数据');
+  addFields(summary, [['主推类目', c.category], ['带货方式', c.contentType], ['平均件单价（元）', c.avgPrice], ['全部带货结算额（元）', c.settlement], ['直播结算总额（元）', liveSettlementLabel(c)], ['直播结算占比', c.liveShare], ['直播 GPM（元）', c.gpm], ['直播场次', c.liveSessions], ['粉丝数', c.followers], ['所在地', c.location], ['带货统计周期', c.period], ['详情读取', c.verified ? '已读取主页可见资料' : '仅列表或尚待补充']]); body.append(summary);
+  const skincare = detailSection('护肤商品样本');
+  addFields(skincare, [['护肤关键词命中', c.skincareHits ?? '未读取'], ['已读商品样本数', c.productSampleSize ?? '未读取'], ['页面商品总数', c.productTotal ?? '未读取']]);
+  skincare.append(el('p', 'field-help', '仅依据已读商品名称中的护肤关键词。样本比例不等同完整带货历史，建议打开主页复核。')); body.append(skincare);
+  const sceneSection = detailSection('场景分析 · 原始指标');
+  const sceneLabels = { viewers: '看播人数', avgViewers: '场均看播人数', avgOnline: '场均在线人数', avgWatchDuration: '平均停留时长', conversionRate: '成交转化率', settlement: '场景结算额', gpm: '场景 GPM', transactions: '成交人数', liveSessions: '直播场次' };
+  addFields(sceneSection, [['场景统计周期', c.scenePeriod], ...Object.entries(sceneLabels).filter(([key]) => c.scene?.[key] !== undefined && c.scene?.[key] !== '').map(([key, label]) => [label, c.scene[key]])]);
+  sceneSection.append(el('p', 'field-help', '场景分只在本批相同周期达人中比较。至少3位达人、2项共同指标才产生相对评分。')); body.append(sceneSection);
+  const dimensions = detailSection('适配度评分依据');
+  if (!r.dimensions.length) dimensions.append(el('p', 'source-metadata', '配置商品类目和筛选条件后，这里会显示逐项得分与依据。'));
+  for (const dimension of r.dimensions) {
+    const item = el('div', 'dimension-row'), header = el('div'), title = el('span', '', dimension.label);
+    title.append(el('small', '', `权重 ${dimension.weight}`));
+    header.append(title, el('span', 'dimension-value', dimension.score === null ? '待核实' : `${Number(dimension.score.toFixed(1))} / 100`));
+    item.append(header, el('p', '', dimension.reason)); dimensions.append(item);
+  }
+  body.append(dimensions);
+  const warnings = [...new Set([...(r.hardFailures || []), ...r.missing.map(label => `${label}仍需核实`), ...(c.issues || [])])];
+  if (warnings.length) { const section = detailSection('需要核实'); const list = el('ul', 'detail-notes'); list.append(...warnings.map(value => el('li', '', value))); section.append(list); body.append(section); }
+  const evidence = Object.entries(c.evidence || {});
+  if (evidence.length) {
+    const section = detailSection('采集依据'), list = el('dl', 'evidence-list');
+    for (const [label, value] of evidence) { const item = el('div'); item.append(el('dt', '', label), el('dd', '', value)); list.append(item); }
+    section.append(list); body.append(section);
+  }
+  const provenance = detailSection('数据来源'), metadata = el('div', 'source-metadata');
+  metadata.append(el('p', '', `采集时间：${absoluteDate(c.capturedAt)}（北京时间）`));
+  metadata.append(el('p', '', `统计周期：${displayValue(c.period)}`));
+  const source = view.demo ? null : safeSource(c.sourceUrl || c.profileUrl);
+  if (source) { const p = el('p', '', '来源页面：'), link = el('a', '', '打开精选联盟来源页'); link.href = source; link.target = '_blank'; link.rel = 'noopener noreferrer'; p.append(link); metadata.append(p); }
+  if (view.demo) metadata.append(el('p', '', '演示数据为虚构示例，不包含真实达人主页。'));
+  provenance.append(metadata); body.append(provenance); $('detail-body').replaceChildren(body);
+  const profile = view.demo ? null : safeProfileUrl(c.profileUrl), link = $('detail-source');
+  if (profile) { link.href = profile; link.removeAttribute('aria-disabled'); link.textContent = '查看达人主页'; link.hidden = false; }
+  else { link.removeAttribute('href'); link.setAttribute('aria-disabled', 'true'); link.hidden = true; }
+  activateDialog('detail-dialog');
+}
+
+function download(content, filename, type) {
+  const blob = new Blob([content], { type }), url = URL.createObjectURL(blob), link = el('a');
+  link.href = url; link.download = filename; document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function filenameDate() { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date()); }
+function csvValue(raw) {
+  let value = String(raw ?? '');
+  if (/^[\s\u0000-\u001f]*[=+\-@]/.test(value) || /^[\t\r\n]/.test(value)) value = `'${value}`;
+  return `"${value.replaceAll('"', '""')}"`;
+}
+function exportCsv() {
+  const selected = view.selected.size ? scoreRows().filter(row => view.selected.has(row.creator.id)).sort(compareRows) : view.rows;
+  if (!selected.length) return toast('当前没有可导出的达人。');
+  const headers = ['数据类型', '达人名称', '微信号', '微信读取状态', '适配分', '评级', '评分资料覆盖率', '主推类目', '带货方式', '平均件单价（元）', '全部带货结算额（元）', '直播结算总额（元，含推算标记）', '直播结算占比', '直播GPM（元）', '直播场次', '粉丝数', '护肤关键词命中数', '已读商品样本数', '页面商品总数', '场景看播人数', '场景场均在线', '场景停留时长', '场景成交转化率', '场景统计周期', '带货统计周期', '采集时间（北京时间）', '评分依据', '待核实项', '达人主页'];
+  const rows = selected.map(({ creator: c, result: r }) => [view.demo ? '虚构演示数据' : '本机采集数据', c.name, wechatValue(c), wechatStatusLabel(c), r.score, r.grade, `${r.coverage}%`, c.category, c.contentType, c.avgPrice, c.settlement, liveSettlementLabel(c), c.liveShare, c.gpm, c.liveSessions, c.followers, c.skincareHits, c.productSampleSize, c.productTotal, c.scene?.viewers, c.scene?.avgOnline, c.scene?.avgWatchDuration, c.scene?.conversionRate, c.scenePeriod, c.period, absoluteDate(c.capturedAt), r.reasons.join('；'), [...r.missing, ...(c.issues || [])].join('；'), view.demo ? '演示数据无真实主页' : safeProfileUrl(c.profileUrl) || '']);
+  download('\ufeff' + [headers, ...rows].map(row => row.map(csvValue).join(',')).join('\r\n'), `${view.demo ? '演示数据-' : ''}达人筛选-${filenameDate()}.csv`, 'text/csv;charset=utf-8');
+  toast(`已导出 ${selected.length} 位${view.demo ? '演示' : ''}达人。`);
+}
+function exportBackup() {
+  if (view.demo) return toast('演示数据不写入真实备份。');
+  download(JSON.stringify({ format: 'creator-selection-desk', version: 1, exportedAt: new Date().toISOString(), creators: state.creators, config: state.config }, null, 2), `达人库备份-${filenameDate()}.json`, 'application/json');
+  toast('已导出达人库与评分规则备份。');
+}
+async function importBackup(event) {
+  const file = event.target.files?.[0]; event.target.value = '';
+  if (!file || view.demo) return;
+  if (isRunning()) return toast('请先停止扫描，再导入备份。');
+  try {
+    if (file.size > 10 * 1024 * 1024) throw new Error('备份文件不能超过 10 MB。');
+    const parsed = JSON.parse(await file.text());
+    const entries = Array.isArray(parsed) ? parsed : parsed.creators;
+    if (!Array.isArray(entries) || entries.length > 10000) throw new Error('请选择有效的达人 JSON 备份，最多包含 10,000 位达人。');
+    const creators = entries.map(sanitizeCreator).filter(c => c && !c.id.startsWith('demo-'));
+    if (!creators.length) throw new Error('备份中没有可导入的真实达人，或缺少有效的精选联盟主页。');
+    await saveCreators(creators);
+    await reload();
+    toast(`已合并 ${creators.length} 条达人资料${creators.length < entries.length ? `，跳过 ${entries.length - creators.length} 条无效或演示数据` : ''}。评分沿用当前规则。`);
+  } catch (error) { toast(`导入失败：${error.message}`); }
+}
+
+function clearFilters() {
+  view.filters = { query: '', grade: '', category: '', coverage: '', period: '' }; view.page = 0;
+  $('search').value = '';
+  for (const key of ['grade', 'category', 'coverage', 'period']) $(`filter-${key}`).value = '';
+  renderTable();
+}
+function toggleDemo() {
+  if ($('detail-dialog').open) $('detail-dialog').close();
+  view.demo = !view.demo; view.selected.clear(); clearFilters(); render();
+  toast(view.demo ? '已切换到独立演示，真实达人库未改变。' : '已返回真实达人库。');
+}
+async function reload() {
+  const sequence = ++reloadSequence;
+  try { const next = await loadState(); if (sequence !== reloadSequence) return; state = next; render(); }
+  catch (error) { toast(`读取本机数据失败：${error.message}`); }
+}
+
+function wireEvents() {
+  for (const id of ['open-rules', 'nav-rules', 'empty-rules']) $(id).addEventListener('click', openRules);
+  for (const id of ['open-scan', 'empty-scan', 'scan-more']) $(id).addEventListener('click', openScan);
+  for (const [id, dialog] of [['close-rules', 'rules-dialog'], ['close-scan', 'scan-dialog'], ['close-detail', 'detail-dialog']]) $(id).addEventListener('click', () => $(dialog).close());
+  $('nav-table').addEventListener('click', () => { document.querySelector('.table-card').scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+  for (const id of ['demo-toggle', 'exit-demo']) $(id).addEventListener('click', toggleDemo);
+  $('rules-form').addEventListener('submit', submitRules);
+  $('search').addEventListener('input', event => { view.filters.query = event.target.value; view.page = 0; renderTable(); });
+  for (const key of ['grade', 'category', 'coverage', 'period']) $(`filter-${key}`).addEventListener('change', event => { view.filters[key] = event.target.value; view.page = 0; renderTable(); });
+  $('reset-filters').addEventListener('click', clearFilters);
+  $('clear-selection').addEventListener('click', () => { view.selected.clear(); renderTable(); });
+  $('previous-page').addEventListener('click', () => { view.page = Math.max(0, view.page - 1); renderTable(); });
+  $('next-page').addEventListener('click', () => { view.page += 1; renderTable(); });
+  $('column-toggle').addEventListener('click', () => { const expanded = $('column-menu').hidden; $('column-menu').hidden = !expanded; $('column-toggle').setAttribute('aria-expanded', String(expanded)); });
+  document.addEventListener('click', event => { if (!$('column-menu').hidden && !event.target.closest('.popover-anchor')) { $('column-menu').hidden = true; $('column-toggle').setAttribute('aria-expanded', 'false'); } });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') { $('column-menu').hidden = true; $('column-toggle').setAttribute('aria-expanded', 'false'); } });
+  $('refresh-tabs').addEventListener('click', refreshSourceTabs); $('source-tab').addEventListener('change', renderScan);
+  $('start-scan').addEventListener('click', async () => {
+    $('scan-error').hidden = true;
+    try {
+      if (!config().configured || !config().category) throw new Error('请先设置目标类目和选人规则，再开始扫描。');
+      const options = { tabId: Number($('source-tab').value), maxPages: Number($('scan-pages').value), maxCreators: Number($('scan-creators').value), details: $('scan-details').checked };
+      if (!Number.isInteger(options.tabId) || !options.tabId) throw new Error('请选择精选联盟来源页面。');
+      if (!Number.isInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > 30) throw new Error('扫描页数须为 1–30 之间的整数。');
+      if (!Number.isInteger(options.maxCreators) || options.maxCreators < 1 || options.maxCreators > 500) throw new Error('达人数须为 1–500 之间的整数。');
+      $('start-scan').disabled = true; await startScan(options); await reload(); toast('扫描任务已开始，结果会自动更新到表格。');
+    } catch (error) { showError('scan-error', error); renderScan(); }
+  });
+  $('stop-scan').addEventListener('click', async () => { try { $('stop-scan').disabled = true; await stopScan(); await reload(); toast('已请求停止扫描，已采集资料会保留。'); } catch (error) { showError('scan-error', error); renderScan(); } });
+  $('export-csv').addEventListener('click', exportCsv); $('export-json').addEventListener('click', exportBackup);
+  $('import-json').addEventListener('click', () => { if (!view.demo) $('backup-file').click(); });
+  $('backup-file').addEventListener('change', importBackup);
+  for (const dialog of document.querySelectorAll('dialog')) dialog.addEventListener('click', event => { if (event.target === dialog) { const rect = dialog.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close(); } });
+}
+
+completeBusinessFields(); buildWeightFields(); buildColumnMenu(); wireEvents();
+subscribe(() => { void reload(); });
+await reload();
