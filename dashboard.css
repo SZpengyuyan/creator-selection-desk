@@ -13,3 +13,22 @@ td:first-child { z-index: 2; background: #fff; }
 .wechat-copy { flex-shrink: 0; border: 1px solid #d8e6e1; background: #f5faf8; border-radius: 4px; color: var(--accent); padding: 3px 7px; font-size: 11px; }
 .wechat-copy:hover { background: var(--accent-soft); border-color: #b4d4c8; }
 .detail-section .wechat-value { max-width: 360px; font-size: 14px; }
+
+/* Low-glare dark workspace */
+:root{color-scheme:dark;--accent:#67d4be;--accent-hover:#43bca6;--accent-soft:#203c39;--line:#344449;--muted:#a3b3b4;--text:#e1ebea;background:#10191b;color:var(--text)}
+body,.main-content{background:#10191b;color:var(--text)}
+.sidebar,.topbar,.table-card,.summary-strip,dialog{background:#192629;color:var(--text);border-color:var(--line)}
+.page-heading h1,.creator-name,.table-card-title h2,.dialog-header h2{color:#e4efed}
+.nav-item,.local-note,.summary-strip span,.field,.checkbox-label,.detail-fields dd,td{color:#b6c8c6}
+.nav-item:hover,.button-secondary:hover{background:#2a3c3d}
+.nav-count,.badge-neutral,.table-card-title>div:first-child>span{background:#304343;color:#c0d4d0}
+.button-primary{background:#247f70;border-color:#247f70;color:#fff}.button-primary:hover{background:#2b9987}
+.button-secondary,.filter-select select,.search-field input,.field input,.field select{background-color:#223235;color:#deebe8;border-color:#405356}
+.filter-select select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%23b4c9c4' stroke-width='1.5'%3E%3Cpath d='m3 4 3 3 3-3'/%3E%3C/svg%3E")}
+.summary-strip>div,td,.dimension-row,.evidence-list>div{border-color:var(--line)}
+th{background:#223235;color:#bdcfcb}td:first-child,td.name-col{background:#192629}tbody tr:hover td,tbody tr:hover td:first-child,tbody tr:hover td.name-col{background:#243739}tbody tr.selected td,tbody tr.selected td:first-child,tbody tr.selected td.name-col{background:#25433f}
+.scan-summary,.scan-progress,.rule-explanation,.detail-score{background:#203633;border-color:#35554c;color:#b9d6cb}.scan-summary strong,.detail-score .big-score>strong,.detail-section h3,.dimension-row .dimension-value{color:#92d9c5}
+.scan-summary>div>span:last-child,.scan-progress>p,.detail-score p{color:#a8c3b9}
+.badge-success,.grade-S,.grade-A{background:#20443a;color:#9ee3bf}.grade-B{background:#28434c;color:#b5dbea}.grade-C{background:#49452d;color:#eadca1}.grade-pending,.scan-environment,.demo-banner{background:#473c29;color:#efcf8d;border-color:#685738}.grade-fail,.form-error{background:#4c302f;color:#f2b2a9;border-color:#724a46}
+.wechat-value,.dimension-row>div{color:#d2e6dd}.wechat-copy{background:#27413b;border-color:#42695c;color:#a4ead6}.wechat-copy:hover{background:#365b51}.creator-avatar{background:#304a43;color:#b1ddce}
+.dialog-header,.dialog-footer{border-color:var(--line)}dialog::backdrop{background:#070e10bb}.detail-dialog::backdrop{background:#070e10aa}
