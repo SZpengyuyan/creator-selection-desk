@@ -11,11 +11,12 @@ const code = source.slice(0, source.indexOf('completeBusinessFields(); buildWeig
 
 function node(tagName = '') {
   return {
-    tagName, children: [], textContent: '', value: '', disabled: false,
+    tagName, children: [], textContent: '', value: '', disabled: false, attributes: {}, listeners: {},
     classList: { toggle() {} },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
-    addEventListener() {}
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    setAttribute(name, value) { this.attributes[name] = value; }
   };
 }
 
@@ -177,4 +178,32 @@ test('switching from a pending square discovery to a profile ignores the old res
   assert.equal(page.state().profile, true);
   assert.equal(page.state().tabId, 2);
   assert.equal(page.get('start-scan').disabled, false);
+});
+
+test('platform quick switches preserve existing selections and send changes for both on and off', async () => {
+  const page = fixture();
+  const reading = page.discover();
+  page.requests[0].resolve({
+    ok: true,
+    groups: [
+      { key: '有联系方式', label: '有联系方式', kind: 'toggle', options: [{ label: '开启', value: 'on' }] },
+      { key: '回复率高', label: '回复率高', kind: 'toggle', options: [{ label: '开启', value: 'on' }] }
+    ],
+    selected: [{ key: '有联系方式', values: ['on'] }]
+  });
+  await reading;
+  const sections = page.get('platform-filter-options').children;
+  const first = sections[0].children[1].children[0].children[0];
+  const second = sections[1].children[1].children[0].children[0];
+  assert.equal(first.attributes.role, 'switch');
+  assert.equal(first.attributes['aria-label'], '有联系方式');
+  assert.equal(first.checked, true);
+  assert.equal(second.checked, false);
+  first.checked = false; first.listeners.change();
+  second.checked = true; second.listeners.change();
+  const options = { tabId: 1 };
+  page.applyScanFilters(options);
+  assert.deepEqual(Array.from(options.platformFilters, item => [item.key, [...item.values]]), [
+    ['有联系方式', []], ['回复率高', ['on']]
+  ]);
 });

@@ -399,6 +399,10 @@ async function discoverPlatformFilters() {
         for (const option of group.options || []) {
           const label = el('label', 'platform-filter-choice'), box = el('input');
           box.type = 'checkbox'; box.checked = values.has(option.value); box.value = option.value;
+          if (group.kind === 'toggle') {
+            box.setAttribute('role', 'switch');
+            box.setAttribute('aria-label', group.label);
+          }
           box.addEventListener('change', () => { if (box.checked) values.add(option.value); else values.delete(option.value); });
           label.append(box, document.createTextNode(option.label)); options.append(label);
         }

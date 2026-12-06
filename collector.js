@@ -520,13 +520,14 @@
   }
 
   const filterLabels = ['结算总额','直播结算总额','视频结算总额','图文结算总额','橱窗结算总额','场均结算额','直播观看次数','单视频结算额','视频观看次数','视频非推广流量占比','单图文结算额','图文观看次数','橱窗订单量','橱窗出单商品数','达人等级','粉丝指数','合作等级'];
-  const complexLabels = ['主推类目','达人画像','粉丝画像','粉丝偏好','结算率高','回复率高','有联系方式','未看过联系方式','可在线沟通','未沟通过','达人号','隐藏新闻号'];
+  const complexLabels = ['主推类目','达人画像','粉丝画像','粉丝偏好'];
+  const toggleLabels = ['结算率高','回复率高','有联系方式','未看过联系方式','可在线沟通','未沟通过','达人号','隐藏新闻号'];
   const norm = value => String(value || '').replace(/\s+/g, '').replace(/[–—]/g, '-');
   function selectedPlatformFilters() {
     const text = pageText(), section = text.split('已筛选')[1]?.split('重置筛选')[0] || '';
     return section.split('\n').map(s => s.trim()).filter(Boolean).map(s => {
       const match = s.match(/^([^：:]+)[：:]\s*(.+)$/);
-      return match ? { key: match[1].trim(), values: match[2].split(/[,，、]/).map(v => v.trim()).filter(Boolean) } : { key: s, values: [] };
+      return match ? { key: match[1].trim(), values: match[2].split(/[,，、]/).map(v => v.trim()).filter(Boolean) } : { key: s, values: toggleLabels.includes(s) ? ['on'] : [] };
     });
   }
   function filterButton(label) {
@@ -638,6 +639,10 @@
     }
     try { groups.push({ key: '内容类型', label: '内容类型', kind: 'multi', options: contentTypeButtons().map(item => ({ label: item.label, value: item.label })), unsupported: false }); }
     catch (error) { groups.push({ key: '内容类型', label: '内容类型', kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
+    for (const label of toggleLabels) {
+      const available = Boolean(filterButton(label));
+      groups.push(available ? { key: label, label, kind: 'toggle', options: [{label: '开启', value: 'on'}], unsupported: false } : { key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: '无法唯一识别该开关，请在原页面设置' });
+    }
     groups.push(...complexLabels.map(label => ({ key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: '请在精选联盟原页面设置，此项暂不能从工作台同步' })));
     return { groups, selected: selectedPlatformFilters() };
   }
@@ -688,10 +693,26 @@
     const current = selectedPlatformFilters();
     for (const item of current) {
       const requested = desired.get(item.key);
-      if (!requested || (!filterLabels.includes(item.key) && item.key !== '内容类型' && item.values.some(value => !requested.some(v => norm(v) === norm(value))))) throw new Error(`来源页面已有筛选「${item.key}」，与工作台条件不一致；请先在原页面调整后重试。`);
+      if (!requested || (!filterLabels.includes(item.key) && !toggleLabels.includes(item.key) && item.key !== '内容类型' && item.values.some(value => !requested.some(v => norm(v) === norm(value))))) throw new Error(`来源页面已有筛选「${item.key}」，与工作台条件不一致；请先在原页面调整后重试。`);
     }
     for (const [key, values] of desired) {
       await ensureSyncActive(task);
+      if (toggleLabels.includes(key)) {
+        if (values.some(value => value !== 'on') || values.length > 1) throw new Error(`「${key}」的开关值无效，已暂停扫描`);
+        const wanted = values.includes('on');
+        const selected = () => selectedPlatformFilters().some(item => item.key === key && item.values.includes('on'));
+        if (selected() !== wanted) {
+          const button = filterButton(key);
+          if (!button) throw new Error(`无法唯一定位「${key}」开关，已暂停扫描`);
+          const before = filterListSnapshot();
+          state.pendingFilterRefresh = before;
+          button.click();
+          const changed = await waitFor(() => selected() === wanted, 5000);
+          if (!changed) throw new Error(`「${key}」未能确认更改，已暂停扫描`);
+          await waitForFilterRefresh(before, task);
+        }
+        continue;
+      }
       if (key === '内容类型') {
         const current = selectedPlatformFilters().filter(item => item.key === key).flatMap(item => item.values);
         const toggle = [...current.filter(value => !values.some(v => norm(v) === norm(value))), ...values.filter(value => !current.some(v => norm(v) === norm(value)))];
@@ -749,6 +770,8 @@
       }
     }
     const final = selectedPlatformFilters();
+    for (const item of current) if (!filterLabels.includes(item.key) && !toggleLabels.includes(item.key) && item.key !== '内容类型' && !item.values.length && !final.some(entry => entry.key === item.key)) throw new Error(`无法核实已有筛选「${item.key}」，已暂停扫描`);
+    for (const [key, values] of desired) if (toggleLabels.includes(key) && final.some(item => item.key === key) !== values.includes('on')) throw new Error(`无法核实「${key}」开关状态，已暂停扫描`);
     for (const [key, values] of desired) for (const value of values) if (!final.some(item => item.key === key && item.values.some(v => norm(v) === norm(value)))) throw new Error(`无法核实「${key}：${value}」，已暂停扫描`);
     for (const item of final) if (!desired.has(item.key) || item.values.some(v => !desired.get(item.key).some(value => norm(v) === norm(value)))) throw new Error(`发现额外筛选「${item.key}」，已暂停扫描`);
     return final;

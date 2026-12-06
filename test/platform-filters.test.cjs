@@ -50,6 +50,46 @@ test('a known menu selection can be cleared without affecting other groups',asyn
   assert.deepEqual([...page.chosen],[]);
 });
 
+function toggleFixture(start = false, { unchanged = false, duplicate = false } = {}) {
+  let clock = 0, selected = start, clicks = 0;
+  const button = {isConnected:true, innerText:'有联系方式', getClientRects:()=>[{}], click(){clicks++; selected=!selected;}};
+  const row = id => ({isConnected:true, innerText:id, getClientRects:()=>[{}], getAttribute:key=>key==='data-row-key'?id:null});
+  const oldRow=row('old'), newRow=row('new');
+  const document = {get body(){return {innerText:`已筛选\n主推类目：个护家清/个人护理\n${selected?'有联系方式\n':''}重置筛选`};},querySelectorAll(selector){
+    if(selector==='button') return duplicate?[button,button]:[button];
+    if(selector==='tbody tr[data-row-key]') return [unchanged || selected===start ? oldRow : newRow];
+    return [];
+  }};
+  const context={URL,Date:class extends Date {static now(){return clock;}},setTimeout(fn,ms){clock+=ms;queueMicrotask(fn);},location:{hostname:'buyin.jinritemai.com',protocol:'https:',pathname:'/dashboard/servicehall/daren-square'},getComputedStyle:()=>({display:'block',visibility:'visible'}),CreatorParser:{safeProfileUrl:value=>value},chrome:{runtime:{onMessage:{addListener(){}}}},document};
+  vm.runInNewContext(source,context);
+  return {apply:context.__apply,get selected(){return selected;},get clicks(){return clicks;}};
+}
+const category = {key:'主推类目',values:['个护家清/个人护理']};
+test('quick toggle can be enabled and source category remains intact',async()=>{
+  const page=toggleFixture();
+  const result=await page.apply([category,{key:'有联系方式',values:['on']}]);
+  assert.equal(page.selected,true); assert.equal(page.clicks,1);
+  assert.ok(result.some(item=>item.key==='有联系方式' && item.values[0]==='on'));
+});
+test('quick toggle can be disabled and an already matching toggle is not clicked',async()=>{
+  const page=toggleFixture(true);
+  await page.apply([category,{key:'有联系方式',values:['on']}]);
+  assert.equal(page.clicks,0);
+  await page.apply([category,{key:'有联系方式',values:[]}]);
+  assert.equal(page.selected,false); assert.equal(page.clicks,1);
+});
+test('quick toggle refuses ambiguous controls and waits for refreshed rows',async()=>{
+  const ambiguous=toggleFixture(false,{duplicate:true});
+  await assert.rejects(ambiguous.apply([category,{key:'有联系方式',values:['on']}]),/无法唯一定位/);
+  assert.equal(ambiguous.clicks,0);
+  const stale=toggleFixture(false,{unchanged:true});
+  await assert.rejects(stale.apply([category,{key:'有联系方式',values:['on']}]),/未能确认达人列表刷新/);
+});
+test('unknown and unmanaged source filters cannot silently be discarded',async()=>{
+  const apply=fixture('有联系方式');
+  await assert.rejects(apply([]),/有联系方式.*不一致/);
+});
+
 test('stopping filter sync during an async check prevents later clicks',async()=>{
  let listener, release, checks=0, optionClicks=0, opened=false;
  const gate=new Promise(resolve=>{release=resolve;});
