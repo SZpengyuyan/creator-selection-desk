@@ -4,6 +4,7 @@ import { sameObservationPeriod } from './lib/scoring.js';
 // The service worker orchestrates only user-started, bounded reads on this host.
 const ORIGIN = 'https://buyin.jinritemai.com';
 let mutation = Promise.resolve();
+let discoveringFilters = false;
 const serialized = action => {
   const next = mutation.then(action, action);
   mutation = next.catch(() => {});
@@ -118,6 +119,7 @@ async function nextDetail(runId) {
 }
 
 async function start(options = {}) {
+  if (discoveringFilters) throw new Error('正在读取筛选选项，请等待完成后再开始扫描');
   const old = await scanState();
   if (['running', 'enriching'].includes(old.status)) throw new Error('已有扫描任务正在运行，请先停止');
   const tabId = Number(options.tabId);
@@ -128,6 +130,7 @@ async function start(options = {}) {
   const maxPages = Math.max(1, Math.min(30, Number(options.maxPages) || 3));
   const maxCreators = Math.max(1, Math.min(500, Number(options.maxCreators) || 30));
   await serialized(async () => {
+    if (discoveringFilters) throw new Error('正在读取筛选选项，请等待完成后再开始扫描');
     if (['running', 'enriching'].includes((await scanState()).status)) throw new Error('已有扫描任务正在运行，请先停止');
     await chrome.storage.local.set({ scan: { runId, tabId, status: 'running', message: '正在读取来源页面', pages: 0, discovered: 0, enriched: 0, errors: 0, maxPages, maxCreators, details: Boolean(options.details), queue: [], startedAt: new Date().toISOString() } });
   });
@@ -154,6 +157,11 @@ async function start(options = {}) {
       if (!applied?.ok) throw new Error(applied?.error || '无法同步筛选，已暂停扫描');
     }
     await chrome.alarms.create(`creator-list-timeout:${runId}`, { when: Date.now() + 45000 });
+    const beforeStart = await scanState();
+    if (beforeStart.runId !== runId || beforeStart.status !== 'running') {
+      await chrome.alarms.clear(`creator-list-timeout:${runId}`);
+      return;
+    }
     const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_SCAN_V3_START', runId, maxPages, maxCreators });
     if (!result?.ok) throw new Error(result?.error || '扫描脚本未能启动');
   } catch (error) {
@@ -223,11 +231,17 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
         if (!Number.isInteger(tabId)) throw new Error('请选择达人广场来源页面');
         const tab = await chrome.tabs.get(tabId);
         if (!isSource(tab.url) || !new URL(tab.url).pathname.includes('daren-square')) throw new Error('请选择达人广场来源页面');
-        if (['running', 'enriching'].includes((await scanState()).status)) throw new Error('扫描中不能读取筛选选项');
-        await inject(tabId);
-        const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_FILTER_DISCOVER' });
-        if (!result?.ok) throw new Error(result?.error || '读取筛选选项失败');
-        return { groups: result.groups, selected: result.selected };
+        await serialized(async () => {
+          if (discoveringFilters) throw new Error('正在读取筛选选项，请等待当前读取完成');
+          if (['running', 'enriching'].includes((await scanState()).status)) throw new Error('扫描中不能读取筛选选项');
+          discoveringFilters = true;
+        });
+        try {
+          await inject(tabId);
+          const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_FILTER_DISCOVER' });
+          if (!result?.ok) throw new Error(result?.error || '读取筛选选项失败');
+          return { groups: result.groups, selected: result.selected };
+        } finally { discoveringFilters = false; }
       }
       if (message.type === 'CREATOR_IMPORT') {
         if (!Array.isArray(message.creators) || message.creators.length > 5000) throw new Error('单次导入须为不超过 5000 条的达人数组');

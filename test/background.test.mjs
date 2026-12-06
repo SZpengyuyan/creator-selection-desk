@@ -22,7 +22,7 @@ const event = () => {
   return { listeners, addListener(listener) { listeners.push(listener); }, removeListener(listener) { const index = listeners.indexOf(listener); if (index !== -1) listeners.splice(index, 1); } };
 };
 
-let db = {}, tabs = new Map(), nextTabId = 10, sendToTab, writes = [];
+let db = {}, tabs = new Map(), nextTabId = 10, sendToTab, createAlarm, writes = [];
 const alarms = new Map();
 const onMessage = event(), onUpdated = event(), onRemoved = event(), onAlarm = event();
 globalThis.chrome = {
@@ -51,7 +51,7 @@ globalThis.chrome = {
   scripting: { async executeScript() { return []; } },
   alarms: {
     onAlarm,
-    async create(name, options) { alarms.set(name, clone(options)); },
+    async create(name, options) { alarms.set(name, clone(options)); await createAlarm(name, options); },
     async clear(name) { return alarms.delete(name); }
   },
   action: { onClicked: event() }
@@ -66,6 +66,7 @@ function reset() {
   nextTabId = 10;
   alarms.clear();
   sendToTab = async () => ({ ok: true });
+  createAlarm = async () => {};
 }
 function dispatch(message, sender = dashboardSender) {
   return new Promise((resolve, reject) => {
@@ -204,5 +205,78 @@ test('background state, period, and sender invariants', { timeout: 10000 }, asyn
     const response = await dispatch({ type: 'CREATOR_START', options: { tabId: 1 } });
     assert.equal(response.ok, false);
     assert.deepEqual(db.scan, before);
+  });
+
+  await t.test('filter discovery excludes a concurrent discovery and START, then releases its lock', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete' });
+    const entered = deferred(), discoveryResult = deferred(), messages = [];
+    sendToTab = async (_tabId, message) => {
+      messages.push(message.type);
+      if (message.type === 'CREATOR_FILTER_DISCOVER') { entered.resolve(); return discoveryResult.promise; }
+      return { ok: true };
+    };
+    const discovery = dispatch({ type: 'CREATOR_FILTER_DISCOVER', tabId: 1 });
+    await entered.promise;
+    const repeated = await dispatch({ type: 'CREATOR_FILTER_DISCOVER', tabId: 1 });
+    assert.equal(repeated.ok, false);
+    assert.match(repeated.error, /正在读取筛选选项/);
+    const started = await dispatch({ type: 'CREATOR_START', options: { tabId: 1 } });
+    assert.equal(started.ok, false);
+    assert.equal(db.scan.status, 'idle');
+    assert.deepEqual(messages, ['CREATOR_FILTER_DISCOVER']);
+    discoveryResult.resolve({ ok: true, groups: [], selected: [] });
+    assert.equal((await discovery).ok, true);
+    assert.equal((await dispatch({ type: 'CREATOR_START', options: { tabId: 1 } })).ok, true);
+    assert.deepEqual(messages, ['CREATOR_FILTER_DISCOVER', 'CREATOR_SCAN_V3_START']);
+  });
+
+  await t.test('failed filter discovery releases its lock for a retry', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete' });
+    sendToTab = async () => { throw new Error('来源页面关闭'); };
+    const failed = await dispatch({ type: 'CREATOR_FILTER_DISCOVER', tabId: 1 });
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /来源页面关闭/);
+    sendToTab = async () => ({ ok: true, groups: [], selected: [] });
+    assert.equal((await dispatch({ type: 'CREATOR_FILTER_DISCOVER', tabId: 1 })).ok, true);
+  });
+
+  await t.test('filter discovery cannot change a source page while scan filters are being applied', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete' });
+    const entered = deferred(), application = deferred(), messages = [];
+    sendToTab = async (_tabId, message) => {
+      messages.push(message.type);
+      if (message.type === 'CREATOR_FILTER_APPLY') { entered.resolve(); return application.promise; }
+      return { ok: true };
+    };
+    const starting = dispatch({ type: 'CREATOR_START', options: { tabId: 1, platformFilters: [] } });
+    await entered.promise;
+    const discovery = await dispatch({ type: 'CREATOR_FILTER_DISCOVER', tabId: 1 });
+    assert.equal(discovery.ok, false);
+    assert.match(discovery.error, /扫描中不能读取/);
+    assert.deepEqual(messages, ['CREATOR_FILTER_APPLY']);
+    application.resolve({ ok: true, selected: [] });
+    assert.equal((await starting).ok, true);
+    assert.deepEqual(messages, ['CREATOR_FILTER_APPLY', 'CREATOR_SCAN_V3_START']);
+  });
+
+  await t.test('stopping during list alarm creation prevents the later START message', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete' });
+    const entered = deferred(), created = deferred(), messages = [];
+    createAlarm = async name => {
+      if (name.startsWith('creator-list-timeout:')) { entered.resolve(); await created.promise; }
+    };
+    sendToTab = async (_tabId, message) => { messages.push(message.type); return { ok: true }; };
+    const starting = dispatch({ type: 'CREATOR_START', options: { tabId: 1, platformFilters: [] } });
+    await entered.promise;
+    assert.equal((await dispatch({ type: 'CREATOR_STOP' })).ok, true);
+    created.resolve();
+    assert.equal((await starting).ok, true);
+    assert.equal(db.scan.status, 'stopped');
+    assert.deepEqual(messages, ['CREATOR_FILTER_APPLY', 'CREATOR_SCAN_V3_STOP']);
+    assert.equal(alarms.size, 0);
   });
 });
