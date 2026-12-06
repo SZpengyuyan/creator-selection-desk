@@ -7,7 +7,7 @@
   const previous = globalThis.__CREATOR_COLLECTOR_V3__;
   if (previous?.listener && chrome.runtime.onMessage.hasListener(previous.listener)) return;
   if (previous?.task) previous.task.stopped = true;
-  const state = { task: null, listener: null };
+  const state = { task: null, syncTask: null, cancelledRuns: new Set(), listener: null };
   globalThis.__CREATOR_COLLECTOR_V3__ = state;
   const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
   const cleanSourceUrl = () => `${location.origin}${location.pathname}`;
@@ -165,6 +165,11 @@
         const contentTheme = descriptors.slice(1).find(value => !/[·•]|所在地|省|市/.test(value)) || null;
         const location = descriptors.slice(1).find(value => /[·•]|所在地/.test(value)) || null;
         const creator = Parser.parseListRow(cells.map(cell => cell.innerText || ''), headers, name, profileUrl, { category, contentTheme, location, period, periodEvidence: periodText, sourceUrl: cleanSourceUrl() });
+        const level = (infoCell.innerText || '').match(/(?:^|\s)(LV[0-6])(?:\s|$)/i);
+        if (creator && level) {
+          creator.creatorLevel = level[1].toUpperCase().replace('LV', 'L');
+          creator.evidence.creatorLevel = `达人信息显示 ${level[1].toUpperCase()}`;
+        }
         if (creator) deduplicated.set(creator.id, creator);
       }
     }
@@ -201,7 +206,7 @@
   }
 
   function extractProducts() {
-    const productNames = [];
+    const productNames = [], observedProductPrices = [];
     const visitedRows = new Set();
     const productHeaders = table => {
       const headers = Array.from(table.querySelectorAll('thead th, [role="columnheader"]')).map(cell => (cell.innerText || '').trim());
@@ -212,6 +217,7 @@
       const headers = productHeaders(table);
       if (!headers) continue;
       const productIndex = headers.findIndex(label => /^商品信息(?:\s|$)/.test(label));
+      const priceIndex = headers.findIndex(label => /^到手价(?:\s|$)/.test(label));
       let scope = table;
       // Sticky headers can live in a different table from the product rows.
       // Stay inside one table component and require one unambiguous product header.
@@ -231,12 +237,20 @@
         while (headerLength > cells.length && !headers[headerLength - 1]) headerLength--;
         if (cells.length !== headerLength) continue;
         const name = (cells[productIndex]?.innerText || '').trim();
-        if (name && name.length <= 500 && !/^商品信息$/.test(name)) productNames.push(name);
+        if (name && name.length <= 500 && !/^商品信息$/.test(name)) {
+          productNames.push(name);
+          const priceCell = cells[priceIndex];
+          const text = (priceCell?.innerText || '').trim();
+          const prices = text.match(/[¥￥]\s*[\d,]+(?:\.\d+)?/g) || [];
+          // When the cell contains two prices, without a verified visual/DOM
+          // distinction neither is safely attributable to the actual price.
+          if (prices.length === 1) observedProductPrices.push(prices[0].replace(/\s/g, ''));
+        }
       }
     }
     const totalText = pageText().replace(/\s+/g, ' ').match(/共\s*([\d,]+)\s*个带货商品/);
     const total = totalText ? Number(totalText[1].replace(/,/g, '')) : null;
-    return Parser.summarizeProducts(productNames, total);
+    return { ...Parser.summarizeProducts(productNames, total), observedProductPrices };
   }
 
   function scenePanel(sceneTab) {
@@ -328,6 +342,7 @@
       }, 4500) || productSample;
       Object.assign(creator, productSample);
       creator.evidence.productNames = `当前可见商品表采样${creator.productSampleSize}个商品，其中${creator.skincareHits}个名称命中护肤关键词；不代表完整历史商品。`;
+      creator.evidence.observedProductPrices = `带货商品表到手价：读取到 ${creator.observedProductPrices.length} 个单一明确价格；多价格或缺失的商品未计入，仅为当前页面样本。`;
       if (options.switchTabs) {
         const sceneTab = document.getElementById('daren-profile-main-tabs-tab-3');
         if (sceneTab && visible(sceneTab)) {
@@ -487,7 +502,7 @@
         discovered += fresh.length;
         pages++;
         if (fresh.length) await notify(task, 'CREATOR_BATCH', { creators: fresh, page: pages });
-        await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'running', message: `已读取 ${pages} 页，发现 ${discovered} 位不重复达人。`, pages, discovered } });
+        await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'running', message: `已读取 ${pages} 页，发现 ${discovered} 条不同主页记录（可能重复）。`, pages, discovered } });
         if (discovered >= options.maxCreators || pages >= options.maxPages || !activeTask(task)) break;
         const next = await advancePage(task);
         if (!next.advanced) {
@@ -496,7 +511,7 @@
         }
         await delay(650);
       }
-      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'completed', message: `列表读取完成，共 ${pages} 页、${discovered} 位不重复达人。`, pages, discovered } });
+      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'completed', message: `列表读取完成，共 ${pages} 页、${discovered} 条不同主页记录（可能重复）。`, pages, discovered } });
     } catch (error) {
       await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'error', message: String(error?.message || error), pages, discovered } });
     } finally {
@@ -504,8 +519,113 @@
     }
   }
 
+  const filterLabels = ['结算总额','直播结算总额','视频结算总额','图文结算总额','橱窗结算总额','场均结算额','直播观看次数','单视频结算额','视频观看次数','视频非推广流量占比','单图文结算额','图文观看次数','橱窗订单量','橱窗出单商品数','达人等级','粉丝指数','合作等级'];
+  const complexLabels = ['主推类目','内容类型','达人画像','粉丝画像','粉丝偏好','结算率高','回复率高','有联系方式','未看过联系方式','可在线沟通','未沟通过','达人号','隐藏新闻号'];
+  const norm = value => String(value || '').replace(/\s+/g, '').replace(/[–—]/g, '-');
+  function selectedPlatformFilters() {
+    const text = pageText(), section = text.split('已筛选')[1]?.split('重置筛选')[0] || '';
+    return section.split('\n').map(s => s.trim()).filter(Boolean).map(s => {
+      const match = s.match(/^([^：:]+)[：:]\s*(.+)$/);
+      return match ? { key: match[1].trim(), values: match[2].split(/[,，、]/).map(v => v.trim()).filter(Boolean) } : { key: s, values: [] };
+    });
+  }
+  function filterButton(label) {
+    const matches = Array.from(document.querySelectorAll('button')).filter(b => visible(b) && norm(b.innerText) === norm(label));
+    return matches.length === 1 ? matches[0] : null;
+  }
+  function currentOptions() {
+    return Array.from(document.querySelectorAll('[role="option"]')).filter(visible).map(el => ({ element: el, label: (el.innerText || el.getAttribute('aria-label') || '').trim() })).filter(x => x.label);
+  }
+  async function openFilter(label) {
+    const button = filterButton(label);
+    if (!button) throw new Error(`未找到唯一的「${label}」筛选控件`);
+    button.click();
+    const options = await waitFor(() => { const entries = currentOptions(); return entries.length ? entries : null; }, 2000);
+    if (!options) throw new Error(`无法读取「${label}」菜单，请在原页面手动设置`);
+    return options;
+  }
+  function closeFilter() { document.activeElement?.blur?.(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }
+  async function discoverFilters() {
+    if (!isList()) throw new Error('请选择达人广场页面');
+    const groups = [];
+    for (const label of filterLabels) {
+      try {
+        const entries = await openFilter(label);
+        const options = [...new Set(entries.map(x => x.label).filter(x => !/^(不限|全部)$/.test(x)))].map(value => ({ label: value, value }));
+        groups.push({ key: label, label, kind: 'multi', options, unsupported: false });
+      } catch (error) { groups.push({ key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
+      finally { closeFilter(); }
+    }
+    groups.push(...complexLabels.map(label => ({ key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: '请在精选联盟原页面设置，此项暂不能从工作台同步' })));
+    return { groups, selected: selectedPlatformFilters() };
+  }
+  async function ensureSyncActive(task) {
+    if (!task) return; // test helper; production always passes a run id.
+    if (state.syncTask !== task || task.stopped || state.cancelledRuns.has(task.runId)) throw new Error('筛选同步已停止');
+    const { scan } = await chrome.storage.local.get('scan');
+    if (task.stopped || state.syncTask !== task || scan?.runId !== task.runId || scan?.status !== 'running') throw new Error('筛选同步已停止');
+  }
+  async function applyFilters(filters, task) {
+    if (!isList() || !Array.isArray(filters)) throw new Error('同步筛选需要达人广场和有效条件');
+    await ensureSyncActive(task);
+    const desired = new Map(filters.map(f => [f.key, Array.isArray(f.values) ? f.values.map(String) : []]));
+    const current = selectedPlatformFilters();
+    for (const item of current) {
+      const requested = desired.get(item.key);
+      if (!requested || (!filterLabels.includes(item.key) && item.values.some(value => !requested.some(v => norm(v) === norm(value))))) throw new Error(`来源页面已有筛选「${item.key}」，与工作台条件不一致；请先在原页面调整后重试。`);
+    }
+    for (const [key, values] of desired) {
+      await ensureSyncActive(task);
+      if (!filterLabels.includes(key)) {
+        if (!values.length) continue;
+        const found = current.find(item => item.key === key);
+        if (!found || values.some(value => !found.values.some(v => norm(v) === norm(value)))) throw new Error(`「${key}」暂不能自动设置，请先在来源页面选择并确认。`);
+        continue;
+      }
+      // Remove only explicitly observed, unwanted values in this known group.
+      // Never reset other groups and never proceed if the page cannot verify it.
+      const existing = selectedPlatformFilters().filter(item => item.key === key).flatMap(item => item.values);
+      for (const value of existing.filter(value => !values.some(wanted => norm(wanted) === norm(value)))) {
+        try {
+          await ensureSyncActive(task);
+          const options = await openFilter(key), matching = options.filter(item => norm(item.label) === norm(value));
+          if (matching.length !== 1) throw new Error(`「${key}」没有唯一选项「${value}」`);
+          await ensureSyncActive(task);
+          matching[0].element.click();
+          const removed = await waitFor(() => !selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))), 5000);
+          if (!removed) throw new Error(`「${key}：${value}」未能在页面确认取消，已暂停扫描`);
+        } finally { closeFilter(); }
+      }
+      for (const value of values) {
+        if (selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value)))) continue;
+        try {
+          await ensureSyncActive(task);
+          const options = await openFilter(key), matching = options.filter(item => norm(item.label) === norm(value));
+          if (matching.length !== 1) throw new Error(`「${key}」没有唯一选项「${value}」`);
+          await ensureSyncActive(task);
+          matching[0].element.click();
+          const applied = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))), 5000);
+          if (!applied) throw new Error(`「${key}：${value}」未能在页面筛选结果中核实，已暂停扫描`);
+        } finally { closeFilter(); }
+      }
+    }
+    const final = selectedPlatformFilters();
+    for (const [key, values] of desired) for (const value of values) if (!final.some(item => item.key === key && item.values.some(v => norm(v) === norm(value)))) throw new Error(`无法核实「${key}：${value}」，已暂停扫描`);
+    for (const item of final) if (!desired.has(item.key) || item.values.some(v => !desired.get(item.key).some(value => norm(v) === norm(value)))) throw new Error(`发现额外筛选「${item.key}」，已暂停扫描`);
+    return final;
+  }
+
   state.listener = (message, _sender, sendResponse) => {
     if (!message || typeof message.type !== 'string') return false;
+    if (message.type === 'CREATOR_FILTER_DISCOVER') {
+      discoverFilters().then(result => sendResponse({ ok: true, ...result })).catch(error => sendResponse({ ok: false, error: error.message })); return true;
+    }
+    if (message.type === 'CREATOR_FILTER_APPLY') {
+      const runId = String(message.runId || '');
+      if (!runId || runId.length > 200 || state.cancelledRuns.has(runId) || state.syncTask) { sendResponse({ ok: false, error: '筛选任务已停止或缺少有效标识' }); return false; }
+      const task = { runId, stopped: false }; state.syncTask = task;
+      applyFilters(message.filters, task).then(selected => sendResponse({ ok: true, selected })).catch(error => sendResponse({ ok: false, error: error.message })).finally(() => { if (state.syncTask === task) state.syncTask = null; }); return true;
+    }
     if (message.type === 'CREATOR_SCAN_V3_START') {
       if (state.task && !state.task.stopped) {
         sendResponse({ ok: false, error: '该页面已有扫描任务，请先停止再重新开始。' });
@@ -527,6 +647,11 @@
       return false;
     }
     if (message.type === 'CREATOR_SCAN_V3_STOP') {
+      if (message.runId) {
+        if (state.cancelledRuns.size >= 100) state.cancelledRuns.clear();
+        state.cancelledRuns.add(String(message.runId));
+      }
+      if (state.syncTask && (!message.runId || message.runId === state.syncTask.runId)) state.syncTask.stopped = true;
       const task = state.task;
       if (task && (!message.runId || message.runId === task.runId)) {
         task.stopped = true;

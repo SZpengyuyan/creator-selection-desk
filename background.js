@@ -40,7 +40,7 @@ async function mergeCreators(incoming, runId, allowedStatuses) {
       // A new observation cannot erase earlier evidence with absent fields.
       // Period mismatches must not produce a synthetic mixed-period row.
       const samePeriod = sameObservationPeriod(old, c);
-      const base = samePeriod ? old : { id: old.id, name: old.name, category: old.category, profileUrl: old.profileUrl };
+      const base = samePeriod ? old : { id: old.id, name: old.name, category: old.category, creatorLevel: old.creatorLevel, profileUrl: old.profileUrl };
       const sameScenePeriod = sameObservationPeriod(old, c, 'scenePeriod');
       if (sameScenePeriod) c.scene = { ...old.scene, ...c.scene };
       const oldEvidence = samePeriod ? { ...old.evidence } : old.evidence?.category ? { category: old.evidence.category } : {};
@@ -80,7 +80,7 @@ async function processDetail(tabId, runId) {
     const scan = await scanState();
     if (scan.runId !== runId || scan.status !== 'enriching') return;
     const matchingPeriod = sameObservationPeriod(creator, detail);
-    const base = matchingPeriod ? creator : { id: creator.id, name: creator.name, category: creator.category, profileUrl: creator.profileUrl };
+    const base = matchingPeriod ? creator : { id: creator.id, name: creator.name, category: creator.category, creatorLevel: creator.creatorLevel, profileUrl: creator.profileUrl };
     const finalCategory = detail.category || creator.category;
     const issues = [...(creator.issues || []), ...(detail.issues || [])].filter(issue => !(finalCategory && issue.includes('未读取到明确类目')));
     const accepted = await mergeCreators([{ ...base, ...detail, verified: true, category: finalCategory, evidence: { ...(matchingPeriod ? creator.evidence : creator.evidence?.category ? { category: creator.evidence.category } : {}), ...detail.evidence }, issues }], runId, ['enriching']);
@@ -134,6 +134,7 @@ async function start(options = {}) {
   try {
     await inject(tabId);
     if (new URL(tab.url).pathname.includes('daren-profile')) {
+      if (options.platformFilters !== undefined) throw new Error('同步筛选需要选择达人广场，不能使用达人主页。');
       const response = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_EXTRACT_V3_PROFILE', options: { switchTabs: true } });
       if (!response?.ok) throw new Error(response?.error || '当前达人主页无法读取');
       const accepted = await mergeCreators([{ ...(response.creator || response.data), verified: true }], runId, ['running']);
@@ -144,18 +145,26 @@ async function start(options = {}) {
     }
     const state = await scanState();
     if (state.runId !== runId || state.status !== 'running') return;
+    if (options.platformFilters !== undefined) {
+      if (!Array.isArray(options.platformFilters) || options.platformFilters.length > 100) throw new Error('筛选条件格式不正确');
+      await patchScan({ message: '正在同步并核实来源页筛选条件' }, runId, ['running']);
+      const applied = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_FILTER_APPLY', runId, filters: options.platformFilters });
+      const latest = await scanState();
+      if (latest.runId !== runId || latest.status !== 'running') return;
+      if (!applied?.ok) throw new Error(applied?.error || '无法同步筛选，已暂停扫描');
+    }
     await chrome.alarms.create(`creator-list-timeout:${runId}`, { when: Date.now() + 45000 });
     const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_SCAN_V3_START', runId, maxPages, maxCreators });
     if (!result?.ok) throw new Error(result?.error || '扫描脚本未能启动');
   } catch (error) {
-    await patchScan({ status: 'error', message: error.message }, runId, ['running']);
+    await patchScan({ status: 'error', message: `${error.message}；同步前已修改的筛选条件可能保留，请在来源页核实。` }, runId, ['running']);
     throw error;
   }
 }
 
 async function stop() {
   const scan = await scanState();
-  await patchScan({ status: 'stopped', message: '已停止，已读取的资料仍保留' }, scan.runId);
+  await patchScan({ status: 'stopped', message: '已停止，已读取的资料和已同步的筛选可能保留，请在来源页核实。' }, scan.runId);
   if (scan.tabId) try { await chrome.tabs.sendMessage(scan.tabId, { type: 'CREATOR_SCAN_V3_STOP', runId: scan.runId }); } catch { /* tab closed */ }
   if (scan.detailTabId) try { await chrome.tabs.remove(scan.detailTabId); } catch { /* tab closed */ }
   if (scan.runId) { await chrome.alarms.clear(`creator-next:${scan.runId}`); await chrome.alarms.clear(`creator-timeout:${scan.runId}`); await chrome.alarms.clear(`creator-list-timeout:${scan.runId}`); }
@@ -206,9 +215,20 @@ chrome.tabs.onRemoved.addListener(async tabId => {
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (!message || typeof message.type !== 'string') return;
   const run = async () => {
-    if (['CREATOR_START', 'CREATOR_STOP', 'CREATOR_IMPORT'].includes(message.type)) {
+    if (['CREATOR_START', 'CREATOR_STOP', 'CREATOR_IMPORT', 'CREATOR_FILTER_DISCOVER'].includes(message.type)) {
       if (!isDashboard(sender)) throw new Error('仅允许筛选台发起任务');
       if (message.type === 'CREATOR_STOP') { await stop(); return {}; }
+      if (message.type === 'CREATOR_FILTER_DISCOVER') {
+        const tabId = Number(message.tabId);
+        if (!Number.isInteger(tabId)) throw new Error('请选择达人广场来源页面');
+        const tab = await chrome.tabs.get(tabId);
+        if (!isSource(tab.url) || !new URL(tab.url).pathname.includes('daren-square')) throw new Error('请选择达人广场来源页面');
+        if (['running', 'enriching'].includes((await scanState()).status)) throw new Error('扫描中不能读取筛选选项');
+        await inject(tabId);
+        const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_FILTER_DISCOVER' });
+        if (!result?.ok) throw new Error(result?.error || '读取筛选选项失败');
+        return { groups: result.groups, selected: result.selected };
+      }
       if (message.type === 'CREATOR_IMPORT') {
         if (!Array.isArray(message.creators) || message.creators.length > 5000) throw new Error('单次导入须为不超过 5000 条的达人数组');
         return { accepted: await mergeCreators(message.creators) };
