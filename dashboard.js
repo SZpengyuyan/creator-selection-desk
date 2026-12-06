@@ -9,7 +9,9 @@ const view = { demo: false, filters: { query: '', grade: '', category: '', cover
 let state = { creators: [], config: structuredClone(DEFAULT_CONFIG), scan: { status: 'idle' } };
 let toastTimer;
 let reloadSequence = 0;
-let platformFilterState = { tabId: null, groups: [], selected: new Map(), ready: false };
+let platformFilterSequence = 0;
+let platformFilterState = { tabId: null, groups: [], selected: new Map(), ready: false, loading: false };
+let sourceTabs = new Map();
 
 const DEMO_CONFIG = { ...structuredClone(DEFAULT_CONFIG), configured: true, category: '个护家清', productPrice: 99, priceMin: 50, priceMax: 150, minSettlement: 100000, maxSettlement: 1000000, minLiveShare: null, minGpm: null, minLiveSessions: null };
 let demoConfig = structuredClone(DEMO_CONFIG);
@@ -332,13 +334,14 @@ function renderScan() {
   $('scan-issues').hidden = issues.length === 0;
   $('scan-issue-list').replaceChildren(...issues.slice(-20).map(issue => el('li', '', String(issue))));
   $('stop-scan').disabled = !active || view.demo;
-  $('start-scan').disabled = active || view.demo || !runtimeAvailable() || !$('source-tab').value;
-  $('source-tab').disabled = active; $('refresh-tabs').disabled = active || !runtimeAvailable();
+  $('start-scan').disabled = active || view.demo || !runtimeAvailable() || platformFilterState.loading || !platformFilterState.ready || platformFilterState.tabId !== Number($('source-tab').value);
+  $('source-tab').disabled = active; $('refresh-tabs').disabled = active || platformFilterState.loading || !runtimeAvailable();
 }
 async function refreshSourceTabs() {
   const select = $('source-tab'), previous = select.value;
   try {
     const tabs = await getSourceTabs();
+    sourceTabs = new Map(tabs.map(tab => [Number(tab.id), tab]));
     select.replaceChildren(new Option(tabs.length ? '选择已打开的精选联盟页面' : '未找到精选联盟页面，请先打开达人广场', ''), ...tabs.map(tab => new Option(tab.title || '精选联盟', String(tab.id))));
     if (tabs.some(tab => String(tab.id) === previous)) select.value = previous;
     else if (tabs.length) select.value = String((tabs.find(tab => /daren-square/.test(tab.url || '')) || tabs[0]).id);
@@ -347,15 +350,30 @@ async function refreshSourceTabs() {
 }
 async function discoverPlatformFilters() {
   const container = $('platform-filter-options'), tabId = Number($('source-tab').value);
-  platformFilterState = { tabId, groups: [], selected: new Map(), ready: false };
+  const sequence = ++platformFilterSequence;
+  const isCurrent = () => sequence === platformFilterSequence && tabId === Number($('source-tab').value);
+  platformFilterState = { tabId, groups: [], selected: new Map(), ready: false, loading: runtimeAvailable() && Boolean(tabId) };
+  renderScan();
   container.replaceChildren(el('p', 'field-help', '正在读取精选联盟的可选筛选项…'));
   if (!runtimeAvailable() || !tabId) { container.replaceChildren(el('p', 'field-help', '选择已打开的达人广场后读取筛选选项。')); return; }
+  const sourceUrl = sourceTabs.get(tabId)?.url;
+  if (sourceUrl && safeProfileUrl(sourceUrl)) {
+    platformFilterState = { tabId, groups: [], selected: new Map(), ready: true, loading: false, profile: true };
+    container.replaceChildren(el('p', 'field-help', '当前为单个达人主页，扫描将直接读取该达人，无需同步广场筛选。'));
+    renderScan();
+    return;
+  }
   try {
     const response = await chrome.runtime.sendMessage({ type: 'CREATOR_FILTER_DISCOVER', tabId });
+    if (!isCurrent()) return;
     if (!response?.ok) throw new Error(response?.error || '无法读取来源页筛选项');
-    if (tabId !== Number($('source-tab').value)) return;
     const groups = response.groups || [];
-    const selected = new Map((response.selected || []).map(item => [item.key, new Set(item.values || [])]));
+    const selected = new Map();
+    for (const item of response.selected || []) {
+      const values = selected.get(item.key) || new Set();
+      for (const value of item.values || []) values.add(value);
+      selected.set(item.key, values);
+    }
     // Prefer the user's existing platform selections. New level/settlement
     // defaults are only proposed when that group is not already selected.
     for (const group of groups) {
@@ -366,7 +384,7 @@ async function discoverPlatformFilters() {
         if (matches.length) selected.set(group.key, new Set(matches));
       }
     }
-    platformFilterState = { tabId, groups, selected, ready: true };
+    platformFilterState = { tabId, groups, selected, ready: true, loading: true };
     container.replaceChildren();
     if (!groups.length) { container.append(el('p', 'field-help', '没有识别到筛选选项，请在达人广场确认页面已经加载。')); platformFilterState.ready = false; return; }
     for (const group of groups) {
@@ -389,7 +407,19 @@ async function discoverPlatformFilters() {
       }
       container.append(section);
     }
-  } catch (error) { container.replaceChildren(el('p', 'form-error', `筛选项读取失败：${error.message}`)); }
+  } catch (error) {
+    if (!isCurrent()) return;
+    platformFilterState.ready = false;
+    container.replaceChildren(el('p', 'form-error', `筛选项读取失败：${error.message}`));
+  } finally {
+    if (sequence === platformFilterSequence) { platformFilterState.loading = false; renderScan(); }
+  }
+}
+function applyScanFilters(options) {
+  if (!platformFilterState.ready || platformFilterState.tabId !== options.tabId) throw new Error('请先选择来源页面并读取筛选项，再开始扫描。');
+  if (platformFilterState.profile) return;
+  options.platformFilters = platformFilterState.groups.filter(group => !group.unsupported && group.kind !== 'unsupported').map(group => ({ key: group.key, values: [...(platformFilterState.selected.get(group.key) || [])] }));
+  for (const [key, values] of platformFilterState.selected) if (!options.platformFilters.some(group => group.key === key)) options.platformFilters.push({ key, values: [...values] });
 }
 async function openScan() {
   if (view.demo) return toast('请先返回真实数据，再开始扫描。');
@@ -614,9 +644,7 @@ function wireEvents() {
       if (!config().configured || !config().category) throw new Error('请先设置目标类目和选人规则，再开始扫描。');
       const options = { tabId: Number($('source-tab').value), maxPages: Number($('scan-pages').value), maxCreators: Number($('scan-creators').value), details: $('scan-details').checked };
       if (!Number.isInteger(options.tabId) || !options.tabId) throw new Error('请选择精选联盟来源页面。');
-      if (!platformFilterState.ready || platformFilterState.tabId !== options.tabId) throw new Error('请先选择达人广场并读取筛选项，确认筛选条件后再扫描。');
-      options.platformFilters = platformFilterState.groups.filter(group => !group.unsupported && group.kind !== 'unsupported').map(group => ({ key: group.key, values: [...(platformFilterState.selected.get(group.key) || [])] }));
-      for (const [key, values] of platformFilterState.selected) if (!options.platformFilters.some(group => group.key === key)) options.platformFilters.push({ key, values: [...values] });
+      applyScanFilters(options);
       if (!Number.isInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > 30) throw new Error('扫描页数须为 1–30 之间的整数。');
       if (!Number.isInteger(options.maxCreators) || options.maxCreators < 1 || options.maxCreators > 500) throw new Error('达人数须为 1–500 之间的整数。');
       $('start-scan').disabled = true; await startScan(options); await reload(); toast('扫描任务已开始，结果会自动更新到表格。');
