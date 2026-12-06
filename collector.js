@@ -7,7 +7,7 @@
   const previous = globalThis.__CREATOR_COLLECTOR_V3__;
   if (previous?.listener && chrome.runtime.onMessage.hasListener(previous.listener)) return;
   if (previous?.task) previous.task.stopped = true;
-  const state = { task: null, syncTask: null, cancelledRuns: new Set(), listener: null };
+  const state = { task: null, syncTask: null, discoveringFilters: false, cancelledRuns: new Set(), listener: null };
   globalThis.__CREATOR_COLLECTOR_V3__ = state;
   const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
   const cleanSourceUrl = () => `${location.origin}${location.pathname}`;
@@ -534,33 +534,97 @@
     return matches.length === 1 ? matches[0] : null;
   }
   function contentTypeButtons() {
-    // Locate the two observed row labels, then only use buttons between them.
-    // Labels may also occur in a selected-filter chip: reject ambiguity.
+    // Collapsed rows keep clipped buttons in the DOM. Coordinates can overlap
+    // another row, so find the label's own button container instead.
     const marker = name => Array.from(document.querySelectorAll('span, div, label')).filter(node => visible(node) && !node.children.length && norm(node.innerText) === name);
     const starts = marker('内容类型'), ends = marker('带货数据');
     if (starts.length !== 1 || ends.length !== 1) throw new Error('内容类型区域无法唯一识别，请在原页面设置');
-    const start = starts[0].getBoundingClientRect(), end = ends[0].getBoundingClientRect();
-    if (end.top <= start.top) throw new Error('内容类型区域布局无法确认，请在原页面设置');
-    const buttons = Array.from(document.querySelectorAll('button')).filter(button => {
-      if (!visible(button)) return false;
-      const box = button.getBoundingClientRect();
-      return box.top >= start.top - 12 && box.top < end.top - 12 && box.left >= start.right;
-    }).map(button => ({ element: button, label: norm(button.innerText) })).filter(item => item.label && item.label !== '全部');
-    if (!buttons.length || new Set(buttons.map(item => item.label)).size !== buttons.length) throw new Error('内容类型选项无法唯一识别，请在原页面设置');
-    return buttons;
+    for (let scope = starts[0].parentElement; scope && scope !== document.body; scope = scope.parentElement) {
+      if (scope.contains(ends[0])) break;
+      const buttons = Array.from(scope.querySelectorAll('button')).filter(visible).map(button => ({ element: button, label: norm(button.innerText) })).filter(item => item.label && item.label !== '全部');
+      if (!buttons.length) continue;
+      if (new Set(buttons.map(item => item.label)).size !== buttons.length) break;
+      return buttons;
+    }
+    throw new Error('内容类型选项无法唯一识别，请在原页面设置');
   }
-  function currentOptions() {
-    return Array.from(document.querySelectorAll('[role="option"]')).filter(visible).map(el => ({ element: el, label: (el.innerText || el.getAttribute('aria-label') || '').trim() })).filter(x => x.label);
+  let openedFilter = null;
+  function visibleFilterMenuElement(element) {
+    if (!visible(element)) return false;
+    const ancestors = [];
+    for (let node = element; node; node = node.parentElement) ancestors.push(node);
+    // In a background tab the platform's enter animation may remain at zero
+    // opacity indefinitely even though this is the newly opened listbox.
+    // Exiting nodes always take precedence if the animation is interrupted.
+    const enteringAt = ancestors.findIndex(node => /(?:^|\s)aurora-slide-up-(?:enter|appear)(?:-prepare|-start|-active)?(?:\s|$)/.test(String(node.className || '')));
+    const entering = enteringAt !== -1;
+    if (ancestors.some(node => /(?:^|\s)aurora-slide-up-leave(?:-start|-active)?(?:\s|$)/.test(String(node.className || '')))) return false;
+    try {
+      if (element.checkVisibility?.({ checkOpacity: !entering, checkVisibilityCSS: true }) === false) return false;
+    } catch { /* Older engines may not support the visibility options. */ }
+    // Closed popup portals may retain their layout boxes while a parent fades
+    // to opacity zero. Keep this check local to menus, not list/content rows.
+    for (const [index, node] of ancestors.entries()) {
+      const style = getComputedStyle(node);
+      if ((Number.parseFloat(style.opacity) === 0 && (!entering || index > enteringAt)) || style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none') return false;
+    }
+    return true;
+  }
+  const visibleFilterMenus = () => Array.from(document.querySelectorAll('[role="listbox"]')).filter(visibleFilterMenuElement);
+  function controlledFilterMenus(button) {
+    const ids = (button.getAttribute?.('aria-controls') || '').split(/\s+/).filter(Boolean);
+    return visibleFilterMenus().filter(menu => ids.includes(menu.id || menu.getAttribute('id')));
+  }
+  function currentOptions(menu) {
+    return Array.from(menu.querySelectorAll('[role="option"]')).filter(visibleFilterMenuElement).map(el => ({ element: el, label: (el.innerText || el.getAttribute('aria-label') || '').trim() })).filter(x => x.label);
+  }
+  function closeFilter() {
+    const menu = openedFilter;
+    if (!menu || menu.closing) return;
+    menu.closing = true;
+    // These menus stay open after Escape. Toggle their own trigger instead;
+    // an option may already have closed the menu, so do not reopen it.
+    if (menu.button.isConnected && menu.button.getAttribute?.('aria-expanded') !== 'false' && (!menu.root || visibleFilterMenuElement(menu.root))) menu.button.click();
+  }
+  async function closeFilterAndWait() {
+    const menu = openedFilter;
+    if (!menu) return;
+    closeFilter();
+    const isClosed = () => menu.root ? !visibleFilterMenuElement(menu.root) : !visibleFilterMenus().some(root => !menu.before.has(root)) && menu.button.getAttribute?.('aria-expanded') !== 'true';
+    // Background tab timers can be heavily throttled; check once more after
+    // the wait expires in case the last delayed poll crossed the deadline.
+    const closed = await waitFor(isClosed, 8000) || isClosed();
+    if (!closed) throw new Error(`「${menu.label || '上一个筛选'}」菜单未能确认关闭，请先在原页面关闭菜单后重试`);
+    if (openedFilter === menu) openedFilter = null;
   }
   async function openFilter(label) {
+    const task = state.syncTask;
+    await closeFilterAndWait();
+    await ensureSyncActive(task);
     const button = filterButton(label);
     if (!button) throw new Error(`未找到唯一的「${label}」筛选控件`);
+    const controlled = controlledFilterMenus(button);
+    if (controlled.length > 1) throw new Error(`无法唯一确认「${label}」的独立菜单，请在原页面手动设置`);
+    if (controlled.length === 1) {
+      openedFilter = { button, root: controlled[0], label, closing: false };
+      await closeFilterAndWait();
+      await ensureSyncActive(task);
+    } else if (button.getAttribute?.('aria-expanded') === 'true') throw new Error(`「${label}」已有无法确认归属的展开菜单，请先在原页面关闭`);
+    const menu = { button, root: null, before: new Set(visibleFilterMenus()), label, closing: false };
+    openedFilter = menu;
     button.click();
-    const options = await waitFor(() => { const entries = currentOptions(); return entries.length ? entries : null; }, 2000);
-    if (!options) throw new Error(`无法读取「${label}」菜单，请在原页面手动设置`);
+    const options = await waitFor(() => {
+      const linked = controlledFilterMenus(button);
+      const candidates = linked.length ? linked : visibleFilterMenus().filter(root => !menu.before.has(root));
+      if (candidates.length > 1) throw new Error(`无法唯一确认「${label}」的独立菜单，请在原页面手动设置`);
+      if (candidates.length !== 1 || button.getAttribute?.('aria-expanded') === 'false') return null;
+      menu.root = candidates[0];
+      const entries = currentOptions(menu.root);
+      return entries.length ? entries : null;
+    }, 2000);
+    if (!options) throw new Error(`无法读取「${label}」的独立菜单，请在原页面手动设置`);
     return options;
   }
-  function closeFilter() { document.activeElement?.blur?.(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }
   async function discoverFilters() {
     if (!isList()) throw new Error('请选择达人广场页面');
     const groups = [];
@@ -570,7 +634,7 @@
         const options = [...new Set(entries.map(x => x.label).filter(x => !/^(不限|全部)$/.test(x)))].map(value => ({ label: value, value }));
         groups.push({ key: label, label, kind: 'multi', options, unsupported: false });
       } catch (error) { groups.push({ key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
-      finally { closeFilter(); }
+      finally { await closeFilterAndWait(); }
     }
     try { groups.push({ key: '内容类型', label: '内容类型', kind: 'multi', options: contentTypeButtons().map(item => ({ label: item.label, value: item.label })), unsupported: false }); }
     catch (error) { groups.push({ key: '内容类型', label: '内容类型', kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
@@ -583,9 +647,43 @@
     const { scan } = await chrome.storage.local.get('scan');
     if (task.stopped || state.syncTask !== task || scan?.runId !== task.runId || scan?.status !== 'running') throw new Error('筛选同步已停止');
   }
+  function filterListSnapshot() {
+    const rows = recognizedListRows();
+    return { rows, identity: rows.map(row => row.getAttribute('data-row-key')).join('\n'), signature: rows.map(row => `${row.getAttribute('data-row-key')}:${row.innerText || ''}`).join('\n') };
+  }
+  async function waitForFilterRefresh(before, task) {
+    const started = Date.now(), deadline = started + 14000, hardDeadline = started + 90000;
+    let stableSignature = null, stableSince = null, polls = 0;
+    while (Date.now() < hardDeadline) {
+      await ensureSyncActive(task);
+      assertAccessiblePage();
+      const current = filterListSnapshot();
+      const busy = Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(visible);
+      polls++;
+      // A chip update, replaced DOM nodes, or a temporary empty table can all
+      // precede the response. Require changed row data, then a quiet interval.
+      if (current.identity !== before.identity && current.rows.length && !busy) {
+        if (current.signature !== stableSignature || stableSince === null) {
+          stableSignature = current.signature;
+          stableSince = Date.now();
+        }
+        if (Date.now() - stableSince >= 700) {
+          if (state.pendingFilterRefresh === before) state.pendingFilterRefresh = null;
+          return;
+        }
+      } else stableSince = null;
+      // Background tabs may delay the first timer well beyond the ordinary
+      // deadline. Allow at least three observations and a pending stability
+      // check, but never accept unchanged rows as a fresh result.
+      if (Date.now() >= deadline && polls >= 3 && stableSince === null) break;
+      await delay(350);
+    }
+    throw new Error('筛选标签已更新，但未能确认达人列表刷新完成；已暂停扫描，请在原页面确认列表加载后重试。');
+  }
   async function applyFilters(filters, task) {
     if (!isList() || !Array.isArray(filters)) throw new Error('同步筛选需要达人广场和有效条件');
     await ensureSyncActive(task);
+    if (state.pendingFilterRefresh) await waitForFilterRefresh(state.pendingFilterRefresh, task);
     const desired = new Map(filters.map(f => [f.key, Array.isArray(f.values) ? f.values.map(String) : []]));
     const current = selectedPlatformFilters();
     for (const item of current) {
@@ -602,9 +700,12 @@
           const matches = contentTypeButtons().filter(item => norm(item.label) === norm(value));
           if (matches.length !== 1) throw new Error(`无法唯一定位内容类型「${value}」，已暂停扫描`);
           const wasSelected = current.some(v => norm(v) === norm(value));
+          const before = filterListSnapshot();
+          state.pendingFilterRefresh = before;
           matches[0].element.click();
           const changed = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))) !== wasSelected, 5000);
           if (!changed) throw new Error(`内容类型「${value}」未能确认更改，已暂停扫描`);
+          await waitForFilterRefresh(before, task);
         }
         continue;
       }
@@ -623,10 +724,13 @@
           const options = await openFilter(key), matching = options.filter(item => norm(item.label) === norm(value));
           if (matching.length !== 1) throw new Error(`「${key}」没有唯一选项「${value}」`);
           await ensureSyncActive(task);
+          const before = filterListSnapshot();
+          state.pendingFilterRefresh = before;
           matching[0].element.click();
           const removed = await waitFor(() => !selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))), 5000);
           if (!removed) throw new Error(`「${key}：${value}」未能在页面确认取消，已暂停扫描`);
-        } finally { closeFilter(); }
+          await waitForFilterRefresh(before, task);
+        } finally { await closeFilterAndWait(); }
       }
       for (const value of values) {
         if (selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value)))) continue;
@@ -635,10 +739,13 @@
           const options = await openFilter(key), matching = options.filter(item => norm(item.label) === norm(value));
           if (matching.length !== 1) throw new Error(`「${key}」没有唯一选项「${value}」`);
           await ensureSyncActive(task);
+          const before = filterListSnapshot();
+          state.pendingFilterRefresh = before;
           matching[0].element.click();
           const applied = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))), 5000);
           if (!applied) throw new Error(`「${key}：${value}」未能在页面筛选结果中核实，已暂停扫描`);
-        } finally { closeFilter(); }
+          await waitForFilterRefresh(before, task);
+        } finally { await closeFilterAndWait(); }
       }
     }
     const final = selectedPlatformFilters();
@@ -650,15 +757,24 @@
   state.listener = (message, _sender, sendResponse) => {
     if (!message || typeof message.type !== 'string') return false;
     if (message.type === 'CREATOR_FILTER_DISCOVER') {
-      discoverFilters().then(result => sendResponse({ ok: true, ...result })).catch(error => sendResponse({ ok: false, error: error.message })); return true;
+      if (state.discoveringFilters || state.syncTask || (state.task && !state.task.stopped)) {
+        sendResponse({ ok: false, error: '该页面正在读取筛选选项或扫描，请等待当前任务完成。' });
+        return false;
+      }
+      state.discoveringFilters = true;
+      discoverFilters().finally(() => { state.discoveringFilters = false; }).then(result => sendResponse({ ok: true, ...result })).catch(error => sendResponse({ ok: false, error: error.message })); return true;
     }
     if (message.type === 'CREATOR_FILTER_APPLY') {
       const runId = String(message.runId || '');
-      if (!runId || runId.length > 200 || state.cancelledRuns.has(runId) || state.syncTask) { sendResponse({ ok: false, error: '筛选任务已停止或缺少有效标识' }); return false; }
+      if (!runId || runId.length > 200 || state.cancelledRuns.has(runId) || state.syncTask || state.discoveringFilters || (state.task && !state.task.stopped)) { sendResponse({ ok: false, error: '筛选任务已停止、页面忙碌或缺少有效标识' }); return false; }
       const task = { runId, stopped: false }; state.syncTask = task;
-      applyFilters(message.filters, task).then(selected => sendResponse({ ok: true, selected })).catch(error => sendResponse({ ok: false, error: error.message })).finally(() => { if (state.syncTask === task) state.syncTask = null; }); return true;
+      applyFilters(message.filters, task).finally(() => { if (state.syncTask === task) state.syncTask = null; }).then(selected => sendResponse({ ok: true, selected })).catch(error => sendResponse({ ok: false, error: error.message })); return true;
     }
     if (message.type === 'CREATOR_SCAN_V3_START') {
+      if (state.discoveringFilters || state.syncTask) {
+        sendResponse({ ok: false, error: '正在读取或同步筛选选项，请等待完成后再开始扫描。' });
+        return false;
+      }
       if (state.task && !state.task.stopped) {
         sendResponse({ ok: false, error: '该页面已有扫描任务，请先停止再重新开始。' });
         return false;
@@ -666,6 +782,10 @@
       const runId = String(message.runId || '');
       if (!runId || runId.length > 200) {
         sendResponse({ ok: false, error: '扫描任务缺少有效 runId。' });
+        return false;
+      }
+      if (state.cancelledRuns.has(runId)) {
+        sendResponse({ ok: false, error: '扫描任务已停止，不能重新启动。' });
         return false;
       }
       const task = { runId, stopped: false };

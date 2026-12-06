@@ -1,6 +1,6 @@
 {
   "name": "creator-selection-desk",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "精选联盟达人采集与适配度筛选，Edge 本地扩展",
