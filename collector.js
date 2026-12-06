@@ -520,7 +520,7 @@
   }
 
   const filterLabels = ['结算总额','直播结算总额','视频结算总额','图文结算总额','橱窗结算总额','场均结算额','直播观看次数','单视频结算额','视频观看次数','视频非推广流量占比','单图文结算额','图文观看次数','橱窗订单量','橱窗出单商品数','达人等级','粉丝指数','合作等级'];
-  const complexLabels = ['主推类目','内容类型','达人画像','粉丝画像','粉丝偏好','结算率高','回复率高','有联系方式','未看过联系方式','可在线沟通','未沟通过','达人号','隐藏新闻号'];
+  const complexLabels = ['主推类目','达人画像','粉丝画像','粉丝偏好','结算率高','回复率高','有联系方式','未看过联系方式','可在线沟通','未沟通过','达人号','隐藏新闻号'];
   const norm = value => String(value || '').replace(/\s+/g, '').replace(/[–—]/g, '-');
   function selectedPlatformFilters() {
     const text = pageText(), section = text.split('已筛选')[1]?.split('重置筛选')[0] || '';
@@ -532,6 +532,22 @@
   function filterButton(label) {
     const matches = Array.from(document.querySelectorAll('button')).filter(b => visible(b) && norm(b.innerText) === norm(label));
     return matches.length === 1 ? matches[0] : null;
+  }
+  function contentTypeButtons() {
+    // Locate the two observed row labels, then only use buttons between them.
+    // Labels may also occur in a selected-filter chip: reject ambiguity.
+    const marker = name => Array.from(document.querySelectorAll('span, div, label')).filter(node => visible(node) && !node.children.length && norm(node.innerText) === name);
+    const starts = marker('内容类型'), ends = marker('带货数据');
+    if (starts.length !== 1 || ends.length !== 1) throw new Error('内容类型区域无法唯一识别，请在原页面设置');
+    const start = starts[0].getBoundingClientRect(), end = ends[0].getBoundingClientRect();
+    if (end.top <= start.top) throw new Error('内容类型区域布局无法确认，请在原页面设置');
+    const buttons = Array.from(document.querySelectorAll('button')).filter(button => {
+      if (!visible(button)) return false;
+      const box = button.getBoundingClientRect();
+      return box.top >= start.top - 12 && box.top < end.top - 12 && box.left >= start.right;
+    }).map(button => ({ element: button, label: norm(button.innerText) })).filter(item => item.label && item.label !== '全部');
+    if (!buttons.length || new Set(buttons.map(item => item.label)).size !== buttons.length) throw new Error('内容类型选项无法唯一识别，请在原页面设置');
+    return buttons;
   }
   function currentOptions() {
     return Array.from(document.querySelectorAll('[role="option"]')).filter(visible).map(el => ({ element: el, label: (el.innerText || el.getAttribute('aria-label') || '').trim() })).filter(x => x.label);
@@ -556,6 +572,8 @@
       } catch (error) { groups.push({ key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
       finally { closeFilter(); }
     }
+    try { groups.push({ key: '内容类型', label: '内容类型', kind: 'multi', options: contentTypeButtons().map(item => ({ label: item.label, value: item.label })), unsupported: false }); }
+    catch (error) { groups.push({ key: '内容类型', label: '内容类型', kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
     groups.push(...complexLabels.map(label => ({ key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: '请在精选联盟原页面设置，此项暂不能从工作台同步' })));
     return { groups, selected: selectedPlatformFilters() };
   }
@@ -572,10 +590,24 @@
     const current = selectedPlatformFilters();
     for (const item of current) {
       const requested = desired.get(item.key);
-      if (!requested || (!filterLabels.includes(item.key) && item.values.some(value => !requested.some(v => norm(v) === norm(value))))) throw new Error(`来源页面已有筛选「${item.key}」，与工作台条件不一致；请先在原页面调整后重试。`);
+      if (!requested || (!filterLabels.includes(item.key) && item.key !== '内容类型' && item.values.some(value => !requested.some(v => norm(v) === norm(value))))) throw new Error(`来源页面已有筛选「${item.key}」，与工作台条件不一致；请先在原页面调整后重试。`);
     }
     for (const [key, values] of desired) {
       await ensureSyncActive(task);
+      if (key === '内容类型') {
+        const current = selectedPlatformFilters().filter(item => item.key === key).flatMap(item => item.values);
+        const toggle = [...current.filter(value => !values.some(v => norm(v) === norm(value))), ...values.filter(value => !current.some(v => norm(v) === norm(value)))];
+        for (const value of toggle) {
+          await ensureSyncActive(task);
+          const matches = contentTypeButtons().filter(item => norm(item.label) === norm(value));
+          if (matches.length !== 1) throw new Error(`无法唯一定位内容类型「${value}」，已暂停扫描`);
+          const wasSelected = current.some(v => norm(v) === norm(value));
+          matches[0].element.click();
+          const changed = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))) !== wasSelected, 5000);
+          if (!changed) throw new Error(`内容类型「${value}」未能确认更改，已暂停扫描`);
+        }
+        continue;
+      }
       if (!filterLabels.includes(key)) {
         if (!values.length) continue;
         const found = current.find(item => item.key === key);

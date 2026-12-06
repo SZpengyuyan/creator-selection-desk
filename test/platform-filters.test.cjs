@@ -58,3 +58,17 @@ test('stopping filter sync during an async check prevents later clicks',async()=
  const result=await outcome;
  assert.equal(result.ok,false);assert.match(result.error,/已停止/);assert.equal(optionClicks,0);
 });
+
+test('content type buttons are scoped to their row, toggled and verified',async()=>{
+ let clock=0;const chosen=new Set(['生活家居']);
+ const marker=(text,top,right)=>({isConnected:true,children:[],innerText:text,getClientRects:()=>[{}],getBoundingClientRect:()=>({top,right})});
+ const start=marker('内容类型',100,50),end=marker('带货数据',200,50);
+ let unrelatedClicks=0;
+ const button=(name,top,left)=>({isConnected:true,innerText:name,getClientRects:()=>[{}],getBoundingClientRect:()=>({top,left}),click(){if(top<100) unrelatedClicks++;else if(chosen.has(name))chosen.delete(name);else chosen.add(name);}});
+ const buttons=[button('医疗健康',70,100),button('医疗健康',100,100),button('生活家居',140,100),button('时尚',140,180)];
+ const doc={get body(){return {innerText:`已筛选\n${[...chosen].map(v=>`内容类型：${v}`).join('\n')}\n重置筛选`};},querySelectorAll(selector){return selector==='span, div, label'?[start,end]:selector==='button'?buttons:[];}};
+ const context={URL,Date:class extends Date {static now(){return clock;}},setTimeout(fn,ms){clock+=ms;queueMicrotask(fn);},location:{hostname:'buyin.jinritemai.com',protocol:'https:',pathname:'/dashboard/servicehall/daren-square'},getComputedStyle:()=>({display:'block',visibility:'visible'}),CreatorParser:{},chrome:{runtime:{onMessage:{addListener(){}}}},document:doc};
+ vm.runInNewContext(source,context);
+ await context.__apply([{key:'内容类型',values:['医疗健康','时尚']}]);
+ assert.deepEqual([...chosen].sort(),['医疗健康','时尚'].sort());assert.equal(unrelatedClicks,0);
+});
