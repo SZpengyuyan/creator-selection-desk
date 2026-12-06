@@ -4,6 +4,16 @@ import { sanitizeCreator } from '../lib/store.js';
 
 const base = { name: '测试达人', profileUrl: 'https://buyin.jinritemai.com/dashboard/servicehall/daren-profile?uid=v2_test' };
 
+test('product observations retain only explicit single-live sales and valid prices', () => {
+  const valid = sanitizeCreator({ ...base, liveProductSalesScope: 'single-live-product', liveProductSales: ['250-500', '未知'], observedProductPrices: ['¥99', 'unknown'] });
+  assert.deepEqual(valid.liveProductSales, ['250-500']);
+  assert.equal(valid.liveProductSalesScope, 'single-live-product');
+  assert.deepEqual(valid.observedProductPrices, ['¥99']);
+  const unverified = sanitizeCreator({ ...base, liveProductSalesScope: 'monthly', liveProductSales: ['250-500'], observedProductPrices: [] });
+  assert.equal(unverified.liveProductSales, undefined);
+  assert.equal(unverified.observedProductPrices, undefined);
+});
+
 test('storage keeps visible wechat strings, numeric search IDs and valid capture time', () => {
   for (const wechat of ['wxid_abc123456', '12345678901', 'Business_99', 'abc-123']) {
     const row = sanitizeCreator({ ...base, wechat: ` ${wechat} `, wechatStatus: 'collected', wechatCapturedAt: '2026-12-06T01:02:03.000Z' });
