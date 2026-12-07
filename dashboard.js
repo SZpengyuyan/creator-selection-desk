@@ -377,8 +377,11 @@ async function discoverPlatformFilters() {
     // Prefer the user's existing platform selections. New level/settlement
     // defaults are only proposed when that group is not already selected.
     for (const group of groups) {
+      if (group.kind === 'category-preset' && selected.has(group.key)) {
+        selected.set(group.key, new Set([...selected.get(group.key)].map(value => String(value).replace(/\s+/g, ''))));
+      }
       if (selected.has(group.key) || group.unsupported) continue;
-      const defaults = group.key === '达人等级' ? /^(?:L|LV)[0-2]$/i : group.key === '直播结算总额' ? /^10w[-–—]100w$/i : null;
+      const defaults = group.key === '达人等级' ? /^(?:L|LV)[0-2]$/i : group.key === '直播结算总额' ? /^10w[-–—]100w$/i : group.kind === 'category-preset' ? /^个护家清\/个人护理$/ : null;
       if (defaults) {
         const matches = (group.options || []).filter(option => defaults.test(option.value)).map(option => option.value);
         if (matches.length) selected.set(group.key, new Set(matches));
@@ -396,6 +399,10 @@ async function discoverPlatformFilters() {
       } else {
         const options = el('div', 'platform-filter-choices');
         const values = selected.get(group.key) || new Set(); selected.set(group.key, values);
+        if (group.kind === 'category-preset') {
+          const other = [...values].filter(value => !(group.options || []).some(option => option.value === value));
+          section.append(el('p', 'field-help', `仅支持自动选择个人护理；其他类目请在精选联盟设置。${other.length ? ` 当前来源页已选：${other.join('、')}，将保留；请勿同时勾选个人护理。` : '已有类目不会被覆盖或自动取消。'}`));
+        }
         for (const option of group.options || []) {
           const label = el('label', 'platform-filter-choice'), box = el('input');
           box.type = 'checkbox'; box.checked = values.has(option.value); box.value = option.value;

@@ -207,3 +207,57 @@ test('platform quick switches preserve existing selections and send changes for 
     ['有联系方式', []], ['回复率高', ['on']]
   ]);
 });
+
+test('personal care preset defaults only when the source has no category', async () => {
+  const group = { key: '主推类目', label: '主推类目', kind: 'category-preset', options: [{ label: '个护家清/个人护理', value: '个护家清/个人护理' }] };
+  for (const existing of [[], [{ key:'主推类目', values:['美妆/面部护肤'] }]]) {
+    const page=fixture(), reading=page.discover();
+    page.requests[0].resolve({ok:true,groups:[group],selected:existing});
+    await reading;
+    assert.deepEqual(selected(page,'主推类目'),existing.length ? ['美妆/面部护肤'] : ['个护家清/个人护理']);
+    const section=page.get('platform-filter-options').children[0];
+    const box=section.children[2].children[0].children[0];
+    assert.equal(box.checked,existing.length===0);
+    if(existing.length) assert.match(visibleText(section),/美妆\/面部护肤/);
+  }
+});
+
+test('category paths with whitespace show the matching preset and send one canonical value', async () => {
+  const page = fixture(), reading = page.discover();
+  page.requests[0].resolve({
+    ok: true,
+    groups: [{ key: '主推类目', label: '主推类目', kind: 'category-preset', options: [{ label: '个护家清/个人护理', value: '个护家清/个人护理' }] }],
+    selected: [
+      { key: '主推类目', values: ['个护家清 / 个人护理'] },
+      { key: '主推类目', values: [' 个护家清/个人护理 ', '个护家清/个人护理'] }
+    ]
+  });
+  await reading;
+  const section = page.get('platform-filter-options').children[0];
+  const box = section.children[2].children[0].children[0];
+  assert.equal(box.checked, true);
+  assert.doesNotMatch(visibleText(section), /请勿同时勾选/);
+  assert.deepEqual(selected(page, '主推类目'), ['个护家清/个人护理']);
+  // Even a repeated change event must not add an equivalent second path.
+  box.listeners.change();
+  const options = { tabId: 1 };
+  page.applyScanFilters(options);
+  assert.deepEqual(Array.from(options.platformFilters[0].values), ['个护家清/个人护理']);
+});
+
+test('whitespace normalization preserves another source category without selecting personal care', async () => {
+  const page = fixture(), reading = page.discover();
+  page.requests[0].resolve({
+    ok: true,
+    groups: [{ key: '主推类目', label: '主推类目', kind: 'category-preset', options: [{ label: '个护家清/个人护理', value: '个护家清/个人护理' }] }],
+    selected: [{ key: '主推类目', values: ['美妆 / 面部护肤', '美妆/面部护肤'] }]
+  });
+  await reading;
+  const section = page.get('platform-filter-options').children[0];
+  assert.equal(section.children[2].children[0].children[0].checked, false);
+  assert.match(visibleText(section), /美妆\/面部护肤/);
+  assert.deepEqual(selected(page, '主推类目'), ['美妆/面部护肤']);
+  const options = { tabId: 1 };
+  page.applyScanFilters(options);
+  assert.deepEqual(Array.from(options.platformFilters[0].values), ['美妆/面部护肤']);
+});

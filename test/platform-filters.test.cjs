@@ -21,6 +21,50 @@ test('manual category must match the live page exactly before scanning', async (
   await assert.rejects(apply([{key:'主推类目',values:['个护家清/家清纸品']}]), /不一致/);
 });
 
+function categoryFixture(initial = '', {duplicate = false, stale = false, delayedMenu = false, delayedChip = false} = {}) {
+  let clock = 0, selected = initial, open = false, itemClicks = 0, menuAt = 0, chipAt = 0, delayed = false;
+  const visual = {isConnected:true,getClientRects:()=>[{}]};
+  const item = {...visual,innerText:'个人护理',click(){itemClicks++; selected='个护家清/个人护理'; chipAt=clock+(delayedChip?10000:0);}};
+  const menu = {...visual,querySelectorAll:()=>duplicate?[item,item]:[item]};
+  const button = {...visual,innerText:'个护家清',click(){open=true;menuAt=clock+(delayedMenu?10000:0);}};
+  const rows = id => ({...visual,innerText:id,getAttribute:key=>key==='data-row-key'?id:null});
+  const oldRow=rows('old'),newRow=rows('new');
+  const doc={get body(){return {innerText:`已筛选\n${selected && clock>=chipAt?`主推类目：${selected}\n`:''}重置筛选`};},querySelectorAll(selector){
+    if(selector==='button') return [button];
+    if(selector==='[role="menu"]') return open && clock>=menuAt?[menu]:[];
+    if(selector==='tbody tr[data-row-key]') return [selected && !stale ? newRow : oldRow];
+    return [];
+  },dispatchEvent(){open=false;}};
+  const context={URL,Date:class extends Date{static now(){return clock;}},setTimeout(fn,ms){clock+=!delayed && ((delayedMenu && open && !selected) || (delayedChip && selected)) ? (delayed=true,20000) : ms;queueMicrotask(fn);},KeyboardEvent:class{},location:{hostname:'buyin.jinritemai.com',protocol:'https:',pathname:'/dashboard/servicehall/daren-square'},getComputedStyle:()=>({display:'block',visibility:'visible'}),CreatorParser:{safeProfileUrl:value=>value},chrome:{runtime:{onMessage:{addListener(){}}}},document:doc};
+  vm.runInNewContext(source,context);
+  return {apply:context.__apply,get selected(){return selected;},get clicks(){return itemClicks;}};
+}
+test('the verified personal care preset applies only after explicit selection and checks fresh rows',async()=>{
+  const page=categoryFixture();
+  await page.apply([{key:'主推类目',values:[]}]);
+  assert.equal(page.clicks,0);
+  await page.apply([{key:'主推类目',values:['个护家清/个人护理']}]);
+  assert.equal(page.selected,'个护家清/个人护理'); assert.equal(page.clicks,1);
+});
+test('category preset cannot overwrite a different category or use ambiguous options',async()=>{
+  const existing=categoryFixture('美妆/面部护肤');
+  await assert.rejects(existing.apply([{key:'主推类目',values:['个护家清/个人护理']}]),/不一致|不会覆盖/);
+  assert.equal(existing.clicks,0);
+  const ambiguous=categoryFixture('',{duplicate:true});
+  await assert.rejects(ambiguous.apply([{key:'主推类目',values:['个护家清/个人护理']}]),/无法唯一定位/);
+  assert.equal(ambiguous.clicks,0);
+  const stale=categoryFixture('',{stale:true});
+  await assert.rejects(stale.apply([{key:'主推类目',values:['个护家清/个人护理']}]),/未能确认达人列表刷新/);
+});
+test('category discovery and applied-chip checks observe once after a throttled timer',async()=>{
+  for (const options of [{delayedMenu:true},{delayedChip:true}]) {
+    const page=categoryFixture('',options);
+    await page.apply([{key:'主推类目',values:['个护家清/个人护理']}]);
+    assert.equal(page.selected,'个护家清/个人护理');
+    assert.equal(page.clicks,1);
+  }
+});
+
 function menuFixture(start) {
   let clock=0, opened=false;
   const chosen = new Set(start);
@@ -385,3 +429,34 @@ for (const menuHiding of ['opacity', 'ancestor-opacity', 'native', 'ancestor-nat
     for (const state of page.states) assert.equal(state.clicks, 2);
   });
 }
+
+test('hidden menus retaining interrupted enter classes do not block closing or reopening', async () => {
+  const page = independentMenusFixture({ menuHiding: 'ancestor-native-ignored' });
+  for (const state of page.states) Object.defineProperty(state.wrapper, 'className', {
+    get: () => 'aurora-select-dropdown aurora-slide-up-enter aurora-slide-up-enter-active'
+  });
+  const response = await page.discover();
+  assert.equal(response.ok, true);
+  const levels = response.groups.find(group => group.key === '达人等级');
+  assert.deepEqual(Array.from(levels.options, option => option.value), ['L0', 'L1', 'L2']);
+  for (const state of page.states) assert.equal(state.clicks, 2);
+  assert.deepEqual(page.visibleOwnMenus, []);
+});
+
+test('an opened zero-opacity enter animation remains readable until its menu starts closing', async () => {
+  const page = independentMenusFixture({ preopened: '直播结算总额', menuHiding: 'enter-animation' });
+  for (const state of page.states) {
+    Object.defineProperty(state.wrapper, 'className', {
+      get: () => 'aurora-select-dropdown aurora-slide-up-enter aurora-slide-up-enter-start'
+    });
+    state.menu.checkVisibility = options => state.expanded || !options.checkOpacity;
+  }
+  const response = await page.discover();
+  assert.equal(response.ok, true);
+  const settlement = response.groups.find(group => group.key === '直播结算总额');
+  assert.deepEqual(Array.from(settlement.options, option => option.value), ['10w-100w', '100w以上']);
+  assert.equal(page.states[0].clicks, 3, 'the initial opened menu is closed, reopened, and closed again');
+  assert.equal(page.states[1].clicks, 2);
+  assert.equal(page.states[2].clicks, 2);
+  assert.deepEqual(page.visibleOwnMenus, []);
+});

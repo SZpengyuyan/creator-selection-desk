@@ -520,7 +520,8 @@
   }
 
   const filterLabels = ['结算总额','直播结算总额','视频结算总额','图文结算总额','橱窗结算总额','场均结算额','直播观看次数','单视频结算额','视频观看次数','视频非推广流量占比','单图文结算额','图文观看次数','橱窗订单量','橱窗出单商品数','达人等级','粉丝指数','合作等级'];
-  const complexLabels = ['主推类目','达人画像','粉丝画像','粉丝偏好'];
+  const complexLabels = ['达人画像','粉丝画像','粉丝偏好'];
+  const personalCarePath = '个护家清/个人护理';
   const toggleLabels = ['结算率高','回复率高','有联系方式','未看过联系方式','可在线沟通','未沟通过','达人号','隐藏新闻号'];
   const norm = value => String(value || '').replace(/\s+/g, '').replace(/[–—]/g, '-');
   function selectedPlatformFilters() {
@@ -558,7 +559,10 @@
     // opacity indefinitely even though this is the newly opened listbox.
     // Exiting nodes always take precedence if the animation is interrupted.
     const enteringAt = ancestors.findIndex(node => /(?:^|\s)aurora-slide-up-(?:enter|appear)(?:-prepare|-start|-active)?(?:\s|$)/.test(String(node.className || '')));
-    const entering = enteringAt !== -1;
+    // A cancelled enter animation can leave its class on an already closed
+    // popup. Once closing starts, opacity must confirm closure normally.
+    const closingThisMenu = openedFilter?.closing && (!openedFilter.root || ancestors.includes(openedFilter.root));
+    const entering = enteringAt !== -1 && !closingThisMenu;
     if (ancestors.some(node => /(?:^|\s)aurora-slide-up-leave(?:-start|-active)?(?:\s|$)/.test(String(node.className || '')))) return false;
     try {
       if (element.checkVisibility?.({ checkOpacity: !entering, checkVisibilityCSS: true }) === false) return false;
@@ -582,10 +586,11 @@
   function closeFilter() {
     const menu = openedFilter;
     if (!menu || menu.closing) return;
+    const stillOpen = menu.button.isConnected && menu.button.getAttribute?.('aria-expanded') !== 'false' && (!menu.root || visibleFilterMenuElement(menu.root));
     menu.closing = true;
     // These menus stay open after Escape. Toggle their own trigger instead;
     // an option may already have closed the menu, so do not reopen it.
-    if (menu.button.isConnected && menu.button.getAttribute?.('aria-expanded') !== 'false' && (!menu.root || visibleFilterMenuElement(menu.root))) menu.button.click();
+    if (stillOpen) menu.button.click();
   }
   async function closeFilterAndWait() {
     const menu = openedFilter;
@@ -639,6 +644,9 @@
     }
     try { groups.push({ key: '内容类型', label: '内容类型', kind: 'multi', options: contentTypeButtons().map(item => ({ label: item.label, value: item.label })), unsupported: false }); }
     catch (error) { groups.push({ key: '内容类型', label: '内容类型', kind: 'unsupported', options: [], unsupported: true, reason: error.message }); }
+    // This is the one category path verified on the live platform. Discovering
+    // it must not click a menu item, because that would apply a real filter.
+    groups.push({ key: '主推类目', label: '主推类目', kind: 'category-preset', options: [{label: personalCarePath, value: personalCarePath}], unsupported: false });
     for (const label of toggleLabels) {
       const available = Boolean(filterButton(label));
       groups.push(available ? { key: label, label, kind: 'toggle', options: [{label: '开启', value: 'on'}], unsupported: false } : { key: label, label, kind: 'unsupported', options: [], unsupported: true, reason: '无法唯一识别该开关，请在原页面设置' });
@@ -691,6 +699,11 @@
     if (state.pendingFilterRefresh) await waitForFilterRefresh(state.pendingFilterRefresh, task);
     const desired = new Map(filters.map(f => [f.key, Array.isArray(f.values) ? f.values.map(String) : []]));
     const current = selectedPlatformFilters();
+    // Reject an attempted category replacement before touching any other
+    // filters, including when the request contains both old and new paths.
+    const existingCategories = current.filter(item => item.key === '主推类目').flatMap(item => item.values);
+    const wantedCategories = desired.get('主推类目');
+    if (existingCategories.length && (!wantedCategories || wantedCategories.length !== existingCategories.length || existingCategories.some(value => !wantedCategories.some(v => norm(v) === norm(value))))) throw new Error('来源页面已有主推类目，与工作台条件不一致；不会覆盖已有类目。');
     for (const item of current) {
       const requested = desired.get(item.key);
       if (!requested || (!filterLabels.includes(item.key) && !toggleLabels.includes(item.key) && item.key !== '内容类型' && item.values.some(value => !requested.some(v => norm(v) === norm(value))))) throw new Error(`来源页面已有筛选「${item.key}」，与工作台条件不一致；请先在原页面调整后重试。`);
@@ -727,6 +740,47 @@
           const changed = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))) !== wasSelected, 5000);
           if (!changed) throw new Error(`内容类型「${value}」未能确认更改，已暂停扫描`);
           await waitForFilterRefresh(before, task);
+        }
+        continue;
+      }
+      if (key === '主推类目') {
+        const existing = selectedPlatformFilters().filter(item => item.key === key).flatMap(item => item.values);
+        if (values.length === existing.length && values.every(value => existing.some(v => norm(v) === norm(value)))) continue;
+        if (existing.length || values.length !== 1 || norm(values[0]) !== norm(personalCarePath)) throw new Error('其他主推类目请在来源页面设置；不会覆盖已有类目。');
+        const button = filterButton('个护家清');
+        if (!button) throw new Error('无法唯一定位「个护家清」类目菜单，请在来源页面设置。');
+        const menus = () => Array.from(document.querySelectorAll('[role="menu"]')).filter(visibleFilterMenuElement);
+        const beforeMenus = new Set(menus());
+        await ensureSyncActive(task);
+        button.click();
+        let menu;
+        try {
+          const findMenu = () => {
+            const candidates = menus().filter(root => !beforeMenus.has(root) && Array.from(root.querySelectorAll('[role="menuitemcheckbox"]')).some(item => norm(item.innerText) === '个人护理'));
+            return candidates.length === 1 ? candidates[0] : null;
+          };
+          menu = await waitFor(findMenu, 8000);
+          // Background tabs can delay a timer beyond the whole deadline. Make
+          // one last observation after checking the run has not been stopped.
+          await ensureSyncActive(task);
+          if (!menu) menu = findMenu();
+          if (!menu) throw new Error('无法唯一确认「个护家清」类目菜单，请在来源页面设置。');
+          const matches = Array.from(menu.querySelectorAll('[role="menuitemcheckbox"]')).filter(item => visibleFilterMenuElement(item) && norm(item.innerText) === '个人护理');
+          if (matches.length !== 1) throw new Error('无法唯一定位「个人护理」类目，请在来源页面设置。');
+          await ensureSyncActive(task);
+          if (selectedPlatformFilters().some(item => item.key === key)) throw new Error('来源页面主推类目已变化，已暂停；请重新读取筛选项后重试，不会覆盖已有类目。');
+          const before = filterListSnapshot();
+          state.pendingFilterRefresh = before;
+          matches[0].click();
+          const isApplied = () => selectedPlatformFilters().some(item => item.key === key && item.values.some(value => norm(value) === norm(personalCarePath)));
+          let applied = await waitFor(isApplied, 5000);
+          await ensureSyncActive(task);
+          if (!applied) applied = isApplied();
+          if (!applied) throw new Error('未能确认个人护理类目已选择，已暂停扫描。');
+          await waitForFilterRefresh(before, task);
+        } finally {
+          // The category menu responds to Escape; do not click an item to close it.
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         }
         continue;
       }
