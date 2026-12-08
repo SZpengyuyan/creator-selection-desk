@@ -23,6 +23,7 @@ const event = () => {
 };
 
 let db = {}, tabs = new Map(), nextTabId = 10, sendToTab, createAlarm, writes = [];
+const focusedWindows = [];
 const alarms = new Map();
 const onMessage = event(), onUpdated = event(), onRemoved = event(), onAlarm = event();
 globalThis.chrome = {
@@ -48,6 +49,7 @@ globalThis.chrome = {
     async remove(id) { tabs.delete(id); },
     async sendMessage(tabId, message) { return sendToTab(tabId, clone(message)); }
   },
+  windows: { async update(id, patch) { focusedWindows.push({ id, ...clone(patch) }); return { id, ...clone(patch) }; } },
   scripting: { async executeScript() { return []; } },
   alarms: {
     onAlarm,
@@ -62,6 +64,7 @@ assert.equal(onMessage.listeners.length, 1, 'install exactly one service-worker 
 function reset() {
   db = { creators: [], scan: { status: 'idle' } };
   writes = [];
+  focusedWindows.length = 0;
   tabs = new Map([[1, { id: 1, url: profile('sample'), status: 'complete' }]]);
   nextTabId = 10;
   alarms.clear();
@@ -77,11 +80,56 @@ function dispatch(message, sender = dashboardSender) {
   });
 }
 function person(extra = {}) {
-  return { id: 'sample', name: '测试达人', profileUrl: profile('sample'), category: '个护家清', capturedAt: '2026-12-05T08:00:00.000Z', ...extra };
+  return { id: 'sample', name: '测试达人', profileUrl: profile('sample'), category: '个护家清', capturedAt: '2026-12-05T08:00:00.000Z', wechat: 'wx_test_123', wechatStatus: 'collected', ...extra };
 }
 const importRows = creators => dispatch({ type: 'CREATOR_IMPORT', creators });
 
 test('background state, period, and sender invariants', { timeout: 10000 }, async t => {
+  await t.test('only creators with a valid WeChat are kept and the library cleanup also removes orphaned AI results', async () => {
+    reset();
+    db.creators = [person({ wechat: null, wechatStatus: 'not_collected' }), person({ id: 'with-contact', profileUrl: profile('with-contact'), wechat: 'wx_valid_123' })];
+    db.aiEvaluations = { sample: { fitScore: 90 }, 'with-contact': { fitScore: 80 }, orphan: { fitScore: 50 } };
+    const cleanup = await dispatch({ type: 'CREATOR_PRUNE_NO_WECHAT' });
+    assert.equal(cleanup.ok, true);
+    assert.equal(cleanup.removed, 1);
+    assert.deepEqual(db.creators.map(creator => creator.id), ['with-contact']);
+    assert.deepEqual(Object.keys(db.aiEvaluations), ['with-contact']);
+    const imported = await importRows([person({ id: 'missing-contact', profileUrl: profile('missing-contact'), wechat: null, wechatStatus: 'not_collected' })]);
+    assert.equal(imported.accepted, 0);
+    assert.deepEqual(db.creators.map(creator => creator.id), ['with-contact']);
+  });
+
+  await t.test('list discoveries without WeChat stay in the detail queue and are not saved to the library', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete' });
+    db.scan = { status: 'running', runId: 'wechat-run', tabId: 1, maxCreators: 30, queue: [], discovered: 0 };
+    const response = await dispatch({ type: 'CREATOR_BATCH', runId: 'wechat-run', page: 1, creators: [person({ wechat: null, wechatStatus: 'not_collected' })] }, sourceSender);
+    assert.equal(response.ok, true);
+    assert.deepEqual(db.creators, []);
+    assert.equal(db.scan.queue.length, 1, 'the pending entry remains available for the detail reader to check its WeChat');
+    db.scan.details = false;
+    await dispatch({ type: 'CREATOR_SCAN_PROGRESS', runId: 'wechat-run', patch: { status: 'completed', pages: 1 } }, sourceSender);
+    assert.equal(db.scan.queue.length, 0);
+    assert.equal(db.scan.skippedUnverified, 1);
+    assert.match(db.scan.message, /没有核实微信号，未保存到达人库/);
+    assert.deepEqual(db.creators, []);
+  });
+
+  await t.test('a detailed profile without a valid WeChat is counted as skipped and never saved', async () => {
+    reset();
+    const pending = person({ wechat: null, wechatStatus: 'not_collected' });
+    tabs.set(10, { id: 10, url: profile('sample'), status: 'complete' });
+    db.scan = { runId: 'detail-wechat-run', tabId: 1, detailTabId: 10, status: 'enriching', processing: false, queue: [pending], enriched: 0, skippedNoWechat: 0 };
+    sendToTab = async (_tabId, message) => message.type === 'CREATOR_EXTRACT_V3_PROFILE' ? { ok: true, creator: pending } : { ok: true };
+    onUpdated.listeners[0](10, { status: 'complete' });
+    for (let attempt = 0; attempt < 50 && db.scan.queue.length; attempt++) await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(db.creators.length, 0);
+    assert.equal(db.scan.queue.length, 0);
+    assert.equal(db.scan.enriched, 1);
+    assert.equal(db.scan.skippedNoWechat, 1);
+    assert.match(db.scan.message, /没有读取到有效微信号/);
+  });
+
   await t.test('contact survives a new statistics period and a later masked page', async () => {
     reset();
     const captured = '2026-12-05T08:00:00.000Z';
@@ -260,6 +308,38 @@ test('background state, period, and sender invariants', { timeout: 10000 }, asyn
     application.resolve({ ok: true, selected: [] });
     assert.equal((await starting).ok, true);
     assert.deepEqual(messages, ['CREATOR_FILTER_APPLY', 'CREATOR_SCAN_V3_START']);
+  });
+
+  await t.test('a list scan activates its source tab before synchronizing filters', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete', active: false, windowId: 7 });
+    const messages = [];
+    sendToTab = async (_tabId, message) => {
+      messages.push(message.type);
+      if (message.type === 'CREATOR_FILTER_APPLY') assert.equal(tabs.get(1).active, true);
+      return { ok: true, selected: [] };
+    };
+    assert.equal((await dispatch({ type: 'CREATOR_START', options: { tabId: 1, platformFilters: [] } })).ok, true);
+    assert.equal(tabs.get(1).active, true);
+    assert.deepEqual(focusedWindows, [{ id: 7, focused: true }]);
+    assert.deepEqual(messages, ['CREATOR_FILTER_APPLY', 'CREATOR_SCAN_V3_START']);
+  });
+
+  await t.test('a failed filter refresh never starts list collection or reports false progress', async () => {
+    reset();
+    tabs.set(1, { id: 1, url: sourceSender.url, status: 'complete', active: false });
+    const messages = [];
+    sendToTab = async (_tabId, message) => {
+      messages.push(message.type);
+      if (message.type === 'CREATOR_FILTER_APPLY') return { ok: false, error: '筛选标签已更新，但未能确认达人列表刷新完成' };
+      return { ok: true };
+    };
+    const response = await dispatch({ type: 'CREATOR_START', options: { tabId: 1, platformFilters: [] } });
+    assert.equal(response.ok, false);
+    assert.deepEqual(messages, ['CREATOR_FILTER_APPLY']);
+    assert.equal(db.scan.status, 'error');
+    assert.equal(db.scan.pages, 0);
+    assert.equal(db.scan.discovered, 0);
   });
 
   await t.test('stopping during list alarm creation prevents the later START message', async () => {

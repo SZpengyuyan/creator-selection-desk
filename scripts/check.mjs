@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
-for (const file of ['dashboard.html', 'dashboard.css', 'dashboard.js', manifest.background.service_worker, 'collector.js', 'lib/parser.js', 'lib/scoring.js', 'lib/store.js']) await access(path.join(root, file));
+for (const file of ['dashboard.html', 'dashboard.css', 'dashboard.js', manifest.background.service_worker, 'collector.js', 'lib/ai.js', 'lib/parser.js', 'lib/scoring.js', 'lib/store.js']) await access(path.join(root, file));
 for (const folder of ['', 'lib', 'scripts']) {
   for (const filename of await readdir(path.join(root, folder))) {
     if (!/\.(?:m?js)$/.test(filename)) continue;

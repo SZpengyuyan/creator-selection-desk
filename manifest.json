@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "达人筛选台",
-  "version": "0.1.3",
+  "version": "0.1.7",
   "description": "从精选联盟已登录页面整理达人资料，用可解释评分和多维表格择优筛选。数据保存在本机。",
-  "permissions": ["storage", "scripting", "alarms"],
+  "permissions": ["storage", "scripting", "alarms", "windows"],
   "host_permissions": ["https://buyin.jinritemai.com/*"],
+  "optional_host_permissions": ["https://tokenhub.tencentmaas.com/*", "https://*.cloud.tencent.com/*", "https://*.tencentcloudapi.com/*"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "打开达人筛选台" },
   "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'" }

@@ -29,7 +29,8 @@ function fixture() {
   get('source-tab').value = '1';
   const requests = [];
   const context = vm.createContext({
-    structuredClone, DEFAULT_CONFIG: {}, runtimeAvailable: () => true,
+    structuredClone, DEFAULT_CONFIG: {}, DEFAULT_AI_SETTINGS: { baseUrl: 'https://api.hunyuan.cloud.tencent.com/v1', model: 'hunyuan-test' },
+    requestAiEvaluationBatch: async () => new Map(), validateAiSettings: value => value, saveAiData: async () => {}, runtimeAvailable: () => true,
     safeProfileUrl: url => /^https:\/\/buyin\.jinritemai\.com\/dashboard\/servicehall\/daren-profile\?uid=/.test(url) ? url : null,
     document: { getElementById: get, createElement: node, createTextNode: value => ({ textContent: value }) },
     chrome: { runtime: { sendMessage(message) {
@@ -43,7 +44,8 @@ function fixture() {
       applyScanFilters,
       setSourceTabs: tabs => { sourceTabs = new Map(tabs.map(tab => [tab.id, tab])); },
       state: () => platformFilterState,
-      setScan: scan => { state.scan = scan; renderScan(); }
+      setScan: scan => { state.scan = scan; renderScan(); },
+      filterRows: (rows, wechat) => { view.filters.wechat = wechat; return filteredRows(rows); }
     };`, context);
   return { ...context.api, get, requests };
 }
@@ -58,6 +60,18 @@ function response(values) {
 
 function selected(page, key = '内容类型') { return [...(page.state().selected.get(key) || [])]; }
 function visibleText(element) { return [element.textContent, ...(element.children || []).map(visibleText)].join(''); }
+
+test('the wechat filter keeps only creators with a non-empty collected account', () => {
+  const page = fixture();
+  const rows = [
+    { creator: { id: 'has-wechat', wechat: ' wx_account ' }, result: {} },
+    { creator: { id: 'masked', wechat: null, wechatStatus: 'masked' }, result: {} },
+    { creator: { id: 'restricted', wechat: '', wechatStatus: 'restricted' }, result: {} },
+    { creator: { id: 'unavailable', wechatStatus: 'unavailable' }, result: {} }
+  ];
+  assert.deepEqual(Array.from(page.filterRows(rows, 'collected'), row => row.creator.id), ['has-wechat']);
+  assert.equal(page.filterRows(rows, '').length, rows.length);
+});
 
 test('an older discovery success cannot overwrite a newer result on the same source tab', async () => {
   const page = fixture();
@@ -139,6 +153,16 @@ test('discovery disables start and refresh until the current request settles', a
   page.setScan({ status: 'running' });
   assert.equal(page.get('start-scan').disabled, true);
   assert.equal(page.get('refresh-tabs').disabled, true);
+});
+
+test('opening filter discovery during an active scan shows a neutral hint without requesting discovery', async () => {
+  const page = fixture();
+  page.setScan({ status: 'running' });
+  await page.discover();
+  assert.equal(page.requests.length, 0);
+  assert.match(visibleText(page.get('platform-filter-options')), /扫描正在进行.*暂不重复读取筛选项/);
+  assert.doesNotMatch(visibleText(page.get('platform-filter-options')), /读取失败/);
+  assert.equal(page.get('start-scan').disabled, true);
 });
 
 test('a current discovery failure keeps scanning disabled and permits retry', async () => {

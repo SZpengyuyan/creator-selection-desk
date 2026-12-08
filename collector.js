@@ -426,11 +426,14 @@
     }
     scroller ||= document.scrollingElement;
     if (!scroller || !(scroller.clientHeight > 0) || typeof scroller.scrollBy !== 'function') return { advanced: false, end: false, reason: '未找到可确认的达人列表滚动容器，已停止。' };
-    for (let step = 0; step < 3; step++) {
+    const hidden = document.visibilityState === 'hidden' || document.hidden === true;
+    const maxSteps = 10;
+    const waitPerStep = hidden ? 6000 : 4500;
+    for (let step = 0; step < maxSteps; step++) {
       if (task && !activeTask(task)) return { advanced: false, end: false, reason: '扫描已停止。' };
       assertAccessiblePage();
       scroller.scrollBy({ top: Math.max(1, Math.floor(scroller.clientHeight * 0.8)), behavior: 'instant' });
-      const deadline = Date.now() + 3000;
+      const deadline = Date.now() + waitPerStep;
       await delay(500);
       while (Date.now() <= deadline) {
         if (task && !activeTask(task)) return { advanced: false, end: false, reason: '扫描已停止。' };
@@ -446,7 +449,7 @@
         return { advanced: false, end: true, reason: '已到当前达人列表底部，等待后未出现新的达人数据行。' };
       }
     }
-    return { advanced: false, end: false, reason: '已有限滚动 3 次，未读取到新达人，也无法确认列表已结束；请检查原页面是否加载完成。' };
+    return { advanced: false, end: false, reason: `已连续滚动 ${maxSteps} 次，未读取到新达人，且列表尚未到达可确认的底部；请将达人广场切到前台，在达人列表区域继续向下滚动并确认是否还有结果，再重试。` };
   }
 
   async function advancePage(task) {
@@ -467,14 +470,19 @@
     return { advanced: true, reason: '', end: false };
   }
 
-  async function gatherPage(task, capacity) {
+  async function gatherPage(task, capacity, previouslySeen = new Set()) {
     const collected = new Map();
+    const pageSeen = new Set();
+    const duplicates = new Set();
     let quietPasses = 0;
     // Bounded scrolling picks up rows already rendered by virtualized lists.
     for (let pass = 0; pass < 5 && activeTask(task); pass++) {
       const snapshot = extractList();
       const previousCount = collected.size;
       for (const creator of snapshot.creators) {
+        if (pageSeen.has(creator.id)) continue;
+        pageSeen.add(creator.id);
+        if (previouslySeen.has(creator.id)) { duplicates.add(creator.id); continue; }
         if (!collected.has(creator.id) && collected.size < capacity) collected.set(creator.id, creator);
       }
       if (collected.size >= capacity) break;
@@ -483,35 +491,43 @@
       window.scrollBy({ top: Math.max(400, window.innerHeight * 0.8), behavior: 'instant' });
       await delay(450);
     }
-    return Array.from(collected.values());
+    return { creators: Array.from(collected.values()), duplicates: duplicates.size, observed: pageSeen.size };
   }
 
   async function runScan(task, options) {
     let pages = 0;
     let discovered = 0;
+    let duplicates = 0;
+    let completionReason = '';
     const seen = new Set();
     try {
       if (!isList()) throw new Error('请在精选联盟“达人广场”列表页开始扫描；当前地址不是已支持的列表页。');
       await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'running', message: '正在读取当前达人列表…', pages, discovered } });
       for (let index = 0; index < options.maxPages && activeTask(task); index++) {
-        const pageCreators = await gatherPage(task, options.maxCreators - discovered);
+        const gathered = await gatherPage(task, options.maxCreators - discovered, seen);
         if (!activeTask(task)) return;
-        if (!pageCreators.length) throw new Error('未识别到可读取的达人数据行或主页链接，当前列表可能需要适配；未采集任何虚构记录。');
+        const pageCreators = gathered.creators;
+        duplicates += gathered.duplicates;
+        if (!gathered.observed) throw new Error('未识别到可读取的达人数据行或主页链接，当前列表可能需要适配；未采集任何虚构记录。');
         const fresh = pageCreators.filter(creator => !seen.has(creator.id)).slice(0, options.maxCreators - discovered);
         for (const creator of fresh) seen.add(creator.id);
         discovered += fresh.length;
         pages++;
         if (fresh.length) await notify(task, 'CREATOR_BATCH', { creators: fresh, page: pages });
         await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'running', message: `已读取 ${pages} 页，发现 ${discovered} 条不同主页记录（可能重复）。`, pages, discovered } });
-        if (discovered >= options.maxCreators || pages >= options.maxPages || !activeTask(task)) break;
+        if (discovered >= options.maxCreators) { completionReason = `已达到${options.maxCreators}人上限`; break; }
+        if (pages >= options.maxPages) { completionReason = `已达到${options.maxPages}批次上限`; break; }
+        if (!activeTask(task)) return;
         const next = await advancePage(task);
         if (!next.advanced) {
-          if (next.end) break;
+          if (next.end) { completionReason = next.reason || '已到达人列表末尾'; break; }
           throw new Error(next.reason || '没有识别到安全的列表分页控件，已停止。');
         }
         await delay(650);
       }
-      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'completed', message: `列表读取完成，共 ${pages} 页、${discovered} 条不同主页记录（可能重复）。`, pages, discovered } });
+      if (!completionReason) completionReason = discovered >= options.maxCreators ? `已达到${options.maxCreators}人上限` : pages >= options.maxPages ? `已达到${options.maxPages}批次上限` : '列表读取结束';
+      const duplicateNote = duplicates ? `，跳过 ${duplicates} 位跨页重复达人` : '';
+      await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'completed', message: `扫描完成：读取 ${pages} 页，发现 ${discovered} 位不同达人${duplicateNote}；${completionReason}。`, pages, discovered, duplicates, completionReason } });
     } catch (error) {
       await notify(task, 'CREATOR_SCAN_PROGRESS', { patch: { status: 'error', message: String(error?.message || error), pages, discovered } });
     } finally {
@@ -660,22 +676,58 @@
     const { scan } = await chrome.storage.local.get('scan');
     if (task.stopped || state.syncTask !== task || scan?.runId !== task.runId || scan?.status !== 'running') throw new Error('筛选同步已停止');
   }
+  async function waitForVisibleSyncPage(task, timeout = 10000) {
+    const started = Date.now();
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      await ensureSyncActive(task);
+      if (document.visibilityState === 'visible' && document.hidden !== true) {
+        console.info('[达人筛选台] source visibility confirmed', { event: 'source-visible', waitMs: Date.now() - started });
+        return true;
+      }
+      await delay(250);
+    }
+    const visible = document.visibilityState === 'visible' && document.hidden !== true;
+    console.warn('[达人筛选台] source visibility timeout', { event: 'source-visibility-timeout', waitMs: Date.now() - started, visibilityState: document.visibilityState, hidden: document.hidden === true });
+    return visible;
+  }
   function filterListSnapshot() {
     const rows = recognizedListRows();
-    return { rows, identity: rows.map(row => row.getAttribute('data-row-key')).join('\n'), signature: rows.map(row => `${row.getAttribute('data-row-key')}:${row.innerText || ''}`).join('\n') };
+    const busy = Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(visible);
+    const tables = Array.from(document.querySelectorAll('table') || []);
+    const headers = tables.map(table => Array.from(table.querySelectorAll?.('thead th') || []).map(cell => (cell.innerText || cell.getAttribute('aria-label') || '').trim())).find(labels => labels.some(label => /达人信息/.test(label)) && labels.some(label => /直播结算总额/.test(label))) || [];
+    const dataSignature = rows.map(row => {
+      const cells = Array.from(row.children || []).filter(cell => cell.tagName === 'TD' || cell.getAttribute('role') === 'cell');
+      if (!cells.length || !headers.length) return '';
+      return cells.map((cell, index) => /操作|联系|微信/.test(headers[index] || '') ? '' : `${index}:${cell.innerText || ''}`).join('\t');
+    }).join('\n');
+    return { rows, busy, identity: rows.map(row => row.getAttribute('data-row-key')).join('\n'), signature: rows.map(row => `${row.getAttribute('data-row-key')}:${row.innerText || ''}`).join('\n'), dataSignature };
   }
   async function waitForFilterRefresh(before, task) {
-    const started = Date.now(), deadline = started + 14000, hardDeadline = started + 90000;
+    const started = Date.now();
+    const hidden = document.visibilityState === 'hidden' || document.hidden === true;
+    const deadline = started + (hidden ? 60000 : 30000), hardDeadline = started + 90000;
     let stableSignature = null, stableSince = null, polls = 0;
+    let sawIdle = !before.busy, sawNewBusyCycle = false, completedBusyCycle = false;
     while (Date.now() < hardDeadline) {
       await ensureSyncActive(task);
       assertAccessiblePage();
       const current = filterListSnapshot();
-      const busy = Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(visible);
       polls++;
-      // A chip update, replaced DOM nodes, or a temporary empty table can all
-      // precede the response. Require changed row data, then a quiet interval.
-      if (current.identity !== before.identity && current.rows.length && !busy) {
+      if (!current.busy) {
+        if (sawNewBusyCycle) completedBusyCycle = true;
+        sawIdle = true;
+      } else if (sawIdle) {
+        sawNewBusyCycle = true;
+      }
+      // A chip update or temporary empty table can precede the response. Accept
+      // a changed row identity, actual row-node replacement, changed non-action
+      // cell data, or a completed list loading cycle. Same IDs alone are not
+      // evidence; action-cell text and unrelated row labels are ignored.
+      const rowNodesReplaced = current.rows.length === before.rows.length && current.rows.some((row, index) => row !== before.rows[index]);
+      const rowDataChanged = current.dataSignature && before.dataSignature && current.dataSignature !== before.dataSignature;
+      const refreshed = current.identity !== before.identity || rowNodesReplaced || rowDataChanged || completedBusyCycle;
+      if (refreshed && current.rows.length && !current.busy) {
         if (current.signature !== stableSignature || stableSince === null) {
           stableSignature = current.signature;
           stableSince = Date.now();
@@ -687,16 +739,30 @@
       } else stableSince = null;
       // Background tabs may delay the first timer well beyond the ordinary
       // deadline. Allow at least three observations and a pending stability
-      // check, but never accept unchanged rows as a fresh result.
+      // check. A hidden source page gets a longer observation window, although
+      // production scan startup activates the source tab before this wait.
       if (Date.now() >= deadline && polls >= 3 && stableSince === null) break;
       await delay(350);
     }
-    throw new Error('筛选标签已更新，但未能确认达人列表刷新完成；已暂停扫描，请在原页面确认列表加载后重试。');
+    const recovery = hidden
+      ? '来源页在后台可能被浏览器节流；请切回来源页置于前台，等加载结束且达人行出现，再返回工作台重试。'
+      : '请在来源页确认加载结束且达人行已出现，再返回工作台重试。';
+    throw new Error(`筛选标签已更新，但未能确认达人列表刷新完成；已暂停扫描。${recovery}同步的筛选条件可能保留，请先核实。`);
   }
   async function applyFilters(filters, task) {
     if (!isList() || !Array.isArray(filters)) throw new Error('同步筛选需要达人广场和有效条件');
     await ensureSyncActive(task);
+    if (task && (document.visibilityState === 'hidden' || document.hidden === true)) {
+      const visiblePage = await waitForVisibleSyncPage(task);
+      if (!visiblePage) throw new Error('来源页没有切到前台，无法可靠确认筛选刷新；请在达人广场置于前台后重试。');
+    }
     if (state.pendingFilterRefresh) await waitForFilterRefresh(state.pendingFilterRefresh, task);
+    let refreshBefore = null;
+    const noteFilterChange = () => {
+      if (!refreshBefore) refreshBefore = filterListSnapshot();
+      state.pendingFilterRefresh = refreshBefore;
+      return refreshBefore;
+    };
     const desired = new Map(filters.map(f => [f.key, Array.isArray(f.values) ? f.values.map(String) : []]));
     const current = selectedPlatformFilters();
     // Reject an attempted category replacement before touching any other
@@ -717,12 +783,10 @@
         if (selected() !== wanted) {
           const button = filterButton(key);
           if (!button) throw new Error(`无法唯一定位「${key}」开关，已暂停扫描`);
-          const before = filterListSnapshot();
-          state.pendingFilterRefresh = before;
+          noteFilterChange();
           button.click();
           const changed = await waitFor(() => selected() === wanted, 5000);
           if (!changed) throw new Error(`「${key}」未能确认更改，已暂停扫描`);
-          await waitForFilterRefresh(before, task);
         }
         continue;
       }
@@ -734,12 +798,10 @@
           const matches = contentTypeButtons().filter(item => norm(item.label) === norm(value));
           if (matches.length !== 1) throw new Error(`无法唯一定位内容类型「${value}」，已暂停扫描`);
           const wasSelected = current.some(v => norm(v) === norm(value));
-          const before = filterListSnapshot();
-          state.pendingFilterRefresh = before;
+          noteFilterChange();
           matches[0].element.click();
           const changed = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))) !== wasSelected, 5000);
           if (!changed) throw new Error(`内容类型「${value}」未能确认更改，已暂停扫描`);
-          await waitForFilterRefresh(before, task);
         }
         continue;
       }
@@ -769,15 +831,13 @@
           if (matches.length !== 1) throw new Error('无法唯一定位「个人护理」类目，请在来源页面设置。');
           await ensureSyncActive(task);
           if (selectedPlatformFilters().some(item => item.key === key)) throw new Error('来源页面主推类目已变化，已暂停；请重新读取筛选项后重试，不会覆盖已有类目。');
-          const before = filterListSnapshot();
-          state.pendingFilterRefresh = before;
+          noteFilterChange();
           matches[0].click();
           const isApplied = () => selectedPlatformFilters().some(item => item.key === key && item.values.some(value => norm(value) === norm(personalCarePath)));
           let applied = await waitFor(isApplied, 5000);
           await ensureSyncActive(task);
           if (!applied) applied = isApplied();
           if (!applied) throw new Error('未能确认个人护理类目已选择，已暂停扫描。');
-          await waitForFilterRefresh(before, task);
         } finally {
           // The category menu responds to Escape; do not click an item to close it.
           document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -799,12 +859,10 @@
           const options = await openFilter(key), matching = options.filter(item => norm(item.label) === norm(value));
           if (matching.length !== 1) throw new Error(`「${key}」没有唯一选项「${value}」`);
           await ensureSyncActive(task);
-          const before = filterListSnapshot();
-          state.pendingFilterRefresh = before;
+          noteFilterChange();
           matching[0].element.click();
           const removed = await waitFor(() => !selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))), 5000);
           if (!removed) throw new Error(`「${key}：${value}」未能在页面确认取消，已暂停扫描`);
-          await waitForFilterRefresh(before, task);
         } finally { await closeFilterAndWait(); }
       }
       for (const value of values) {
@@ -814,15 +872,18 @@
           const options = await openFilter(key), matching = options.filter(item => norm(item.label) === norm(value));
           if (matching.length !== 1) throw new Error(`「${key}」没有唯一选项「${value}」`);
           await ensureSyncActive(task);
-          const before = filterListSnapshot();
-          state.pendingFilterRefresh = before;
+          noteFilterChange();
           matching[0].element.click();
           const applied = await waitFor(() => selectedPlatformFilters().some(item => item.key === key && item.values.some(v => norm(v) === norm(value))), 5000);
           if (!applied) throw new Error(`「${key}：${value}」未能在页面筛选结果中核实，已暂停扫描`);
-          await waitForFilterRefresh(before, task);
         } finally { await closeFilterAndWait(); }
       }
     }
+    // Apply every requested chip first. The platform may briefly show no rows
+    // between clicks (for example, while selecting several creator levels),
+    // so waiting for refreshed rows after each value can stop the remaining
+    // selections from ever being applied.
+    if (refreshBefore) await waitForFilterRefresh(refreshBefore, task);
     const final = selectedPlatformFilters();
     for (const item of current) if (!filterLabels.includes(item.key) && !toggleLabels.includes(item.key) && item.key !== '内容类型' && !item.values.length && !final.some(entry => entry.key === item.key)) throw new Error(`无法核实已有筛选「${item.key}」，已暂停扫描`);
     for (const [key, values] of desired) if (toggleLabels.includes(key) && final.some(item => item.key === key) !== values.includes('on')) throw new Error(`无法核实「${key}」开关状态，已暂停扫描`);

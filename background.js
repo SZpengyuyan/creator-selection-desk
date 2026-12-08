@@ -22,22 +22,37 @@ async function patchScan(patch, runId, allowedStatuses) {
     return true;
   });
 }
+async function pruneCreatorsWithoutWechat() {
+  return serialized(async () => {
+    const { creators = [], aiEvaluations = {} } = await chrome.storage.local.get(['creators', 'aiEvaluations']);
+    const kept = creators.filter(creator => Boolean(sanitizeCreator(creator)?.wechat));
+    const keptIds = new Set(kept.map(creator => creator.id));
+    const evaluations = Object.fromEntries(Object.entries(aiEvaluations || {}).filter(([id]) => keptIds.has(id)));
+    const removed = creators.length - kept.length;
+    if (removed || Object.keys(evaluations).length !== Object.keys(aiEvaluations || {}).length) await chrome.storage.local.set({ creators: kept, aiEvaluations: evaluations });
+    return removed;
+  });
+}
 async function mergeCreators(incoming, runId, allowedStatuses) {
   return serialized(async () => {
     if (runId) {
       const scan = await scanState();
       if (scan.runId !== runId || !allowedStatuses?.includes(scan.status)) return null;
     }
-    const { creators = [] } = await chrome.storage.local.get('creators');
-    const byId = new Map(creators.map(c => [c.id, c]));
+    const { creators = [], aiEvaluations = {} } = await chrome.storage.local.get(['creators', 'aiEvaluations']);
+    const kept = creators.filter(creator => Boolean(sanitizeCreator(creator)?.wechat));
+    const byId = new Map(kept.map(c => [c.id, c]));
     let accepted = 0;
     for (const raw of incoming) {
       const c = sanitizeCreator(raw);
       if (!c) continue;
       const old = byId.get(c.id) || {};
+      // A candidate is only part of the durable library after a valid contact
+      // has been collected. Existing collected contacts survive later masks.
+      if (!c.wechat && !old.wechat) continue;
       // Contact observations are independent of the statistics period. A list
       // refresh or a later masked view must not erase an already-read contact.
-      const savedContact = !c.wechat && old.wechat ? { wechat: old.wechat, wechatStatus: 'collected', wechatCapturedAt: old.wechatCapturedAt } : {};
+      const savedContact = old.wechat && (!c.wechat || c.wechat === old.wechat) ? { wechat: old.wechat, wechatStatus: 'collected', wechatCapturedAt: old.wechatCapturedAt } : {};
       // A new observation cannot erase earlier evidence with absent fields.
       // Period mismatches must not produce a synthetic mixed-period row.
       const samePeriod = sameObservationPeriod(old, c);
@@ -53,7 +68,9 @@ async function mergeCreators(incoming, runId, allowedStatuses) {
       byId.set(c.id, { ...base, ...c, ...savedContact, verified: Boolean(c.verified || (samePeriod && old.verified)), evidence: { ...oldEvidence, ...c.evidence, ...(savedContact.wechat && old.evidence?.wechat ? { wechat: old.evidence.wechat } : {}) }, issues: [...new Set([...(samePeriod ? old.issues || [] : []), ...c.issues])] });
       accepted++;
     }
-    await chrome.storage.local.set({ creators: [...byId.values()] });
+    const finalCreators = [...byId.values()], retainedIds = new Set(finalCreators.map(creator => creator.id));
+    const evaluations = Object.fromEntries(Object.entries(aiEvaluations || {}).filter(([id]) => retainedIds.has(id)));
+    await chrome.storage.local.set({ creators: finalCreators, aiEvaluations: evaluations });
     return accepted;
   });
 }
@@ -87,7 +104,8 @@ async function processDetail(tabId, runId) {
     const accepted = await mergeCreators([{ ...base, ...detail, verified: true, category: finalCategory, evidence: { ...(matchingPeriod ? creator.evidence : creator.evidence?.category ? { category: creator.evidence.category } : {}), ...detail.evidence }, issues }], runId, ['enriching']);
     if (accepted === null) return;
     await chrome.alarms.clear(`creator-timeout:${runId}`);
-    const saved = await patchScan({ queue: scan.queue.slice(1), enriched: (scan.enriched || 0) + 1, detailTabId: null, processing: false, message: `已读取 ${creator.name} 的主页` }, runId, ['enriching']);
+    const skippedNoWechat = accepted ? (scan.skippedNoWechat || 0) : (scan.skippedNoWechat || 0) + 1;
+    const saved = await patchScan({ queue: scan.queue.slice(1), enriched: (scan.enriched || 0) + 1, skippedNoWechat, detailTabId: null, processing: false, message: accepted ? `已读取 ${creator.name} 的主页并保存微信号` : `已跳过 ${creator.name}：没有读取到有效微信号` }, runId, ['enriching']);
     if (!saved) return;
     try { await chrome.tabs.remove(tabId); } catch { /* already closed */ }
     // A new alarm starts each step as its own event, so service-worker suspension
@@ -95,7 +113,7 @@ async function processDetail(tabId, runId) {
     await chrome.alarms.create(`creator-next:${runId}`, { when: Date.now() + 1500 });
   } catch (error) {
     const scan = await scanState();
-    if (scan.runId === runId && scan.status === 'enriching') await patchScan({ status: 'error', errors: (scan.errors || 0) + 1, processing: false, detailTabId: null, message: `主页读取暂停：${error.message}` }, runId);
+    if (scan.runId === runId && scan.status === 'enriching') await patchScan({ status: 'error', errors: (scan.errors || 0) + 1, queue: [], processing: false, detailTabId: null, message: `主页读取暂停：${error.message}` }, runId);
     await chrome.alarms.clear(`creator-timeout:${runId}`);
     try { await chrome.tabs.remove(tabId); } catch { /* already closed */ }
   }
@@ -135,14 +153,30 @@ async function start(options = {}) {
     await chrome.storage.local.set({ scan: { runId, tabId, status: 'running', message: '正在读取来源页面', pages: 0, discovered: 0, enriched: 0, errors: 0, maxPages, maxCreators, details: Boolean(options.details), queue: [], startedAt: new Date().toISOString() } });
   });
   try {
+    const sourcePath = new URL(tab.url).pathname;
+    const isProfile = sourcePath.includes('daren-profile');
+    const sourceLabel = isProfile ? '达人主页' : '达人广场来源页';
+    await patchScan({ message: `正在切换到${sourceLabel}，以避免页面后台节流` }, runId, ['running']);
+    // Scanning starts from the extension dashboard, which leaves the source
+    // page hidden. Activate it before reading, filtering, or scrolling so the
+    // site and its DOM updates are not throttled as a background tab.
+    const activated = await chrome.tabs.update(tabId, { active: true });
+    if (!activated?.active) throw new Error(`无法将${sourceLabel}切到前台；请手动打开来源页后重试。`);
+    // Activating a tab does not focus its browser window. The content script
+    // uses document.visibilityState to verify refreshes, so focus that window
+    // as well when the source tab lives in another window.
+    if (Number.isInteger(activated.windowId)) {
+      await chrome.windows.update(activated.windowId, { focused: true });
+    }
+    console.info('[达人筛选台] source page activated', { event: 'source-activated', isProfile, hasWindowId: Number.isInteger(activated.windowId) });
     await inject(tabId);
-    if (new URL(tab.url).pathname.includes('daren-profile')) {
+    if (isProfile) {
       if (options.platformFilters !== undefined) throw new Error('同步筛选需要选择达人广场，不能使用达人主页。');
       const response = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_EXTRACT_V3_PROFILE', options: { switchTabs: true } });
       if (!response?.ok) throw new Error(response?.error || '当前达人主页无法读取');
       const accepted = await mergeCreators([{ ...(response.creator || response.data), verified: true }], runId, ['running']);
       if (accepted === null) return;
-      if (!accepted) throw new Error('未读取到有效达人姓名与身份，当前主页结构需要适配');
+      if (!accepted) throw new Error('该达人没有读取到有效微信号，未保存到达人库。');
       await patchScan({ status: 'completed', discovered: 1, enriched: 1, message: '已整理当前达人；批量扫描请选达人广场页面' }, runId, ['running']);
       return;
     }
@@ -150,13 +184,13 @@ async function start(options = {}) {
     if (state.runId !== runId || state.status !== 'running') return;
     if (options.platformFilters !== undefined) {
       if (!Array.isArray(options.platformFilters) || options.platformFilters.length > 100) throw new Error('筛选条件格式不正确');
-      await patchScan({ message: '正在同步并核实来源页筛选条件' }, runId, ['running']);
+      await patchScan({ message: '来源页已置于前台，正在同步并核实筛选条件' }, runId, ['running']);
       const applied = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_FILTER_APPLY', runId, filters: options.platformFilters });
       const latest = await scanState();
       if (latest.runId !== runId || latest.status !== 'running') return;
       if (!applied?.ok) throw new Error(applied?.error || '无法同步筛选，已暂停扫描');
     }
-    await chrome.alarms.create(`creator-list-timeout:${runId}`, { when: Date.now() + 45000 });
+    await chrome.alarms.create(`creator-list-timeout:${runId}`, { when: Date.now() + 90000 });
     const beforeStart = await scanState();
     if (beforeStart.runId !== runId || beforeStart.status !== 'running') {
       await chrome.alarms.clear(`creator-list-timeout:${runId}`);
@@ -165,14 +199,14 @@ async function start(options = {}) {
     const result = await chrome.tabs.sendMessage(tabId, { type: 'CREATOR_SCAN_V3_START', runId, maxPages, maxCreators });
     if (!result?.ok) throw new Error(result?.error || '扫描脚本未能启动');
   } catch (error) {
-    await patchScan({ status: 'error', message: `${error.message}；同步前已修改的筛选条件可能保留，请在来源页核实。` }, runId, ['running']);
+    await patchScan({ status: 'error', queue: [], message: `${error.message}；同步前已修改的筛选条件可能保留，请在来源页核实。` }, runId, ['running']);
     throw error;
   }
 }
 
 async function stop() {
   const scan = await scanState();
-  await patchScan({ status: 'stopped', message: '已停止，已读取的资料和已同步的筛选可能保留，请在来源页核实。' }, scan.runId);
+  await patchScan({ status: 'stopped', queue: [], detailTabId: null, processing: false, message: '已停止；已读取到微信号的资料保留，待核实和无微信号的达人已丢弃。' }, scan.runId);
   if (scan.tabId) try { await chrome.tabs.sendMessage(scan.tabId, { type: 'CREATOR_SCAN_V3_STOP', runId: scan.runId }); } catch { /* tab closed */ }
   if (scan.detailTabId) try { await chrome.tabs.remove(scan.detailTabId); } catch { /* tab closed */ }
   if (scan.runId) { await chrome.alarms.clear(`creator-next:${scan.runId}`); await chrome.alarms.clear(`creator-timeout:${scan.runId}`); await chrome.alarms.clear(`creator-list-timeout:${scan.runId}`); }
@@ -183,7 +217,14 @@ async function finishListing(patch, runId) {
   if (scan.runId !== runId || scan.status !== 'running') return;
   await chrome.alarms.clear(`creator-list-timeout:${runId}`);
   if (!scan.details || patch.status !== 'completed' || !scan.queue?.length) {
-    await patchScan(patch, runId, ['running']); return;
+    const unverified = !scan.details && patch.status === 'completed' ? (scan.queue || []).filter(creator => !sanitizeCreator(creator)?.wechat).length : 0;
+    const completedPatch = unverified ? {
+      ...patch,
+      queue: [],
+      skippedUnverified: (scan.skippedUnverified || 0) + unverified,
+      message: `列表扫描完成；未开启主页详情读取，${unverified} 位达人没有核实微信号，未保存到达人库。`
+    } : patch;
+    await patchScan(completedPatch, runId, ['running']); return;
   }
   if (!(await patchScan({ ...patch, status: 'enriching', detailTabId: null, processing: false, message: '列表已整理，正在逐个读取达人主页' }, runId, ['running']))) return;
   await nextDetail(runId);
@@ -198,13 +239,13 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name.startsWith('creator-list-timeout:')) {
     const runId = alarm.name.slice('creator-list-timeout:'.length);
-    await patchScan({ status: 'error', message: '来源页面长时间未返回新资料，已暂停；已采集内容仍保留' }, runId, ['running']);
+    await patchScan({ status: 'error', queue: [], message: '来源页面长时间未返回新资料，已暂停；已读取到微信号的资料保留，待核实记录已丢弃' }, runId, ['running']);
   }
   if (alarm.name.startsWith('creator-next:')) await nextDetail(alarm.name.slice('creator-next:'.length));
   if (alarm.name.startsWith('creator-timeout:')) {
     const runId = alarm.name.slice('creator-timeout:'.length), state = await scanState();
     if (state.runId !== runId || state.status !== 'enriching') return;
-    await patchScan({ status: 'error', message: '达人主页加载或读取超时，已保留已采集资料', processing: false }, runId);
+    await patchScan({ status: 'error', queue: [], detailTabId: null, message: '达人主页加载或读取超时；已读取到微信号的资料保留，待核实记录已丢弃', processing: false }, runId);
     if (state.detailTabId) try { await chrome.tabs.remove(state.detailTabId); } catch { /* closed */ }
   }
 });
@@ -223,6 +264,10 @@ chrome.tabs.onRemoved.addListener(async tabId => {
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (!message || typeof message.type !== 'string') return;
   const run = async () => {
+    if (message.type === 'CREATOR_PRUNE_NO_WECHAT') {
+      if (!isDashboard(sender)) throw new Error('仅允许筛选台整理本地达人库');
+      return { removed: await pruneCreatorsWithoutWechat() };
+    }
     if (['CREATOR_START', 'CREATOR_STOP', 'CREATOR_IMPORT', 'CREATOR_FILTER_DISCOVER'].includes(message.type)) {
       if (!isDashboard(sender)) throw new Error('仅允许筛选台发起任务');
       if (message.type === 'CREATOR_STOP') { await stop(); return {}; }
@@ -252,20 +297,24 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     }
     const state = await scanState();
     if (!isSource(sender.url) || sender.tab?.id !== state.tabId || message.runId !== state.runId || state.status !== 'running') return {};
-    if (['CREATOR_BATCH', 'CREATOR_SCAN_PROGRESS'].includes(message.type)) await chrome.alarms.create(`creator-list-timeout:${state.runId}`, { when: Date.now() + 45000 });
+    if (['CREATOR_BATCH', 'CREATOR_SCAN_PROGRESS'].includes(message.type)) await chrome.alarms.create(`creator-list-timeout:${state.runId}`, { when: Date.now() + 90000 });
     if (message.type === 'CREATOR_BATCH') {
       const incoming = Array.isArray(message.creators) ? message.creators.slice(0, state.maxCreators) : [];
-      const accepted = await mergeCreators(incoming, message.runId, ['running']);
-      if (accepted === null) return {};
-      if (incoming.length && !accepted) {
+      const queueItems = incoming.map(sanitizeCreator).filter(Boolean);
+      if (incoming.length && !queueItems.length) {
         await patchScan({ status: 'error', message: '发现主页链接，但未识别出有效达人姓名和身份；当前列表结构需要适配，未保存空记录' }, message.runId, ['running']);
         throw new Error('列表资料无法可靠识别，任务已暂停');
+      }
+      const withWechat = queueItems.filter(item => item.wechat);
+      if (withWechat.length) {
+        const accepted = await mergeCreators(withWechat, message.runId, ['running']);
+        if (accepted === null) return {};
       }
       await serialized(async () => {
         const latest = await scanState();
         if (latest.runId !== message.runId || latest.status !== 'running') return;
         const queue = new Map((latest.queue || []).map(c => [c.id, c]));
-        for (const raw of incoming) { const item = sanitizeCreator(raw); if (item && queue.size < latest.maxCreators) queue.set(item.id, item); }
+        for (const item of queueItems) if (queue.size < latest.maxCreators) queue.set(item.id, item);
         await chrome.storage.local.set({ scan: { ...latest, queue: [...queue.values()], discovered: queue.size, pages: Number(message.page) || latest.pages } });
       });
     }
@@ -275,6 +324,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if (['running', 'completed', 'error', 'stopped'].includes(raw.status)) patch.status = raw.status;
       if (typeof raw.message === 'string') patch.message = raw.message.slice(0, 1000);
       if (Number.isInteger(raw.pages)) patch.pages = raw.pages;
+      if (patch.status === 'error') patch.queue = [];
       // Keep the message channel alive while the bounded enrichment loop runs.
       if (patch.status === 'completed') await finishListing(patch, message.runId);
       else await patchScan(patch, message.runId, ['running']);

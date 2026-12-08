@@ -94,6 +94,33 @@ test('a known menu selection can be cleared without affecting other groups',asyn
   assert.deepEqual([...page.chosen],[]);
 });
 
+test('all values in a filter group are clicked before waiting for the final list refresh',async()=>{
+  let clock=0, opened=false, optionClicks=0;
+  const chosen=new Set();
+  const rows=new Map();
+  const listRows=()=>{
+    const id=chosen.has('L0')&&chosen.has('L1')?'filtered':'old';
+    if(!rows.has(id)) rows.set(id,{isConnected:true,innerText:id,getClientRects:()=>[{}],getAttribute:key=>key==='data-row-key'?id:null});
+    return [rows.get(id)];
+  };
+  const button={isConnected:true,innerText:'达人等级',getClientRects:()=>[{}],getAttribute:key=>key==='aria-controls'?'level-menu':key==='aria-expanded'?String(opened):null,click(){opened=!opened;}};
+  const options=['L0','L1','L2'].map(value=>({isConnected:true,innerText:value,getClientRects:()=>opened?[{}]:[],getAttribute:()=>null,click(){optionClicks++;if(chosen.has(value))chosen.delete(value);else chosen.add(value);}}));
+  const menu={id:'level-menu',isConnected:true,getClientRects:()=>opened?[{}]:[],querySelectorAll:()=>options};
+  const document={get body(){return {innerText:`已筛选\n${chosen.size?`达人等级：${[...chosen].join(', ')}\n`:''}重置筛选`};},querySelectorAll(selector){
+    if(selector==='button')return [button];
+    if(selector==='[role="listbox"]')return [menu];
+    if(selector==='[role="option"]')return opened?options:[];
+    if(selector==='tbody tr[data-row-key]')return listRows();
+    return [];
+  }};
+  const context={URL,Date:class extends Date{static now(){return clock;}},setTimeout(fn,ms){clock+=ms;queueMicrotask(fn);},location:{hostname:'buyin.jinritemai.com',protocol:'https:',pathname:'/dashboard/servicehall/daren-square'},getComputedStyle:()=>({display:'block',visibility:'visible'}),CreatorParser:{safeProfileUrl:value=>value},chrome:{runtime:{onMessage:{addListener(){}}}},document};
+  vm.runInNewContext(source,context);
+  await context.__apply([{key:'达人等级',values:['L0','L1']}]);
+  assert.deepEqual([...chosen],['L0','L1']);
+  assert.equal(optionClicks,2);
+  assert.equal(listRows()[0].getAttribute('data-row-key'),'filtered');
+});
+
 function toggleFixture(start = false, { unchanged = false, duplicate = false } = {}) {
   let clock = 0, selected = start, clicks = 0;
   const button = {isConnected:true, innerText:'有联系方式', getClientRects:()=>[{}], click(){clicks++; selected=!selected;}};
@@ -168,23 +195,29 @@ test('content type buttons are scoped to their row, toggled and verified',async(
  assert.deepEqual([...chosen].sort(),['医疗健康','时尚'].sort());assert.equal(unrelatedClicks,0);
 });
 
-function delayedRefreshFixture({ refreshAt = 1050, busyUntil = 0, emptyAt = null, stopAt = null, labelChangeAt = Infinity, firstPollDelay = 0 } = {}) {
+function delayedRefreshFixture({ refreshAt = 1050, busyUntil = 0, emptyAt = null, stopAt = null, labelChangeAt = Infinity, firstPollDelay = 0, sameRows = false, sameIdentityReplacement = false, sameNodeDataChange = false, hidden = false } = {}) {
   let clock = 0, selected = false, listener, opened = false, delayed = false;
-  const row = id => ({isConnected:true,innerText:id,getClientRects:()=>[{}],getAttribute:key=>key==='data-row-key'?id:null});
+  const row = id => ({isConnected:true,innerText:id,children:[{tagName:'TD',innerText:'达人甲',getAttribute:()=>null},{tagName:'TD',innerText:'旧结算值',getAttribute:()=>null},{tagName:'TD',innerText:'操作提示',getAttribute:()=>null}],getClientRects:()=>[{}],getAttribute:key=>key==='data-row-key'?id:null});
   const oldRow = row('old-filter-row'), newRow = row('new-filter-row');
+  const sameIdentityRow = row('old-filter-row');
+  const headerCells = ['达人信息','直播结算总额','操作'].map(innerText=>({innerText,getAttribute:()=>null}));
+  const headerTable = {querySelectorAll:selector=>selector==='thead th'?headerCells:[]};
   const visibleElement = {isConnected:true,getClientRects:()=>[{}]};
   const button = {...visibleElement,innerText:'直播结算总额',getAttribute:key=>key==='aria-controls'?'settlement-menu':key==='aria-expanded'?String(opened):null,click(){opened=!opened;}};
   const option = {...visibleElement,innerText:'10w-100w',getAttribute:()=>null,click(){selected=true;}};
   const menu={id:'settlement-menu',isConnected:true,getClientRects:()=>opened?[{}]:[],querySelectorAll:()=>[option]};
   const document = {
+    visibilityState:hidden?'hidden':'visible',
     get body(){return {innerText:`已筛选\n${selected?'直播结算总额：10w-100w\n':''}重置筛选`};},
     activeElement:null,dispatchEvent(){},
     querySelectorAll(selector){
       if(selected && clock>=labelChangeAt) oldRow.innerText='old-filter-row 附加操作提示';
+      if(selected && clock>=refreshAt && sameNodeDataChange) oldRow.children[1].innerText='更新后的结算值';
+      if(selector==='table') return [headerTable];
       if(selector==='button') return [button];
       if(selector==='[role="listbox"]') return [menu];
       if(selector==='[role="option"]') return [option];
-      if(selector==='tbody tr[data-row-key]') return selected && emptyAt !== null && clock>=emptyAt && clock<refreshAt ? [] : [selected && clock>=refreshAt ? newRow : oldRow];
+      if(selector==='tbody tr[data-row-key]') return selected && emptyAt !== null && clock>=emptyAt && clock<refreshAt ? [] : [selected && clock>=refreshAt ? (sameIdentityReplacement ? sameIdentityRow : sameRows ? oldRow : newRow) : oldRow];
       if(selector==='[aria-busy="true"], [role="progressbar"]') return selected && clock<busyUntil ? [visibleElement] : [];
       return [];
     }
@@ -205,6 +238,30 @@ test('filter sync waits for delayed list data and a stable view before returning
   assert.ok(page.clock>=1750,'the immediate chip update must not release the old rows');
 });
 
+test('a completed loading cycle confirms a refreshed list even when the same creators remain',async()=>{
+  const page=delayedRefreshFixture({refreshAt:Infinity,busyUntil:2100,sameRows:true});
+  const response=await page.apply();
+  assert.equal(response.ok,true);
+  assert.equal(page.row,'old-filter-row');
+  assert.ok(page.clock>=2800,'the completed loading cycle and stable rows must both be observed');
+});
+
+test('replaced list rows confirm refresh when the filtered result has the same creator IDs',async()=>{
+  const page=delayedRefreshFixture({refreshAt:1050,sameIdentityReplacement:true});
+  const response=await page.apply();
+  assert.equal(response.ok,true);
+  assert.equal(page.row,'old-filter-row');
+  assert.ok(page.clock>=1750,'replacement rows must also remain stable before continuing');
+});
+
+test('updated non-action data cells confirm refresh when the same row node and creator ID remain',async()=>{
+  const page=delayedRefreshFixture({refreshAt:1050,sameRows:true,sameNodeDataChange:true});
+  const response=await page.apply();
+  assert.equal(response.ok,true);
+  assert.equal(page.row,'old-filter-row');
+  assert.ok(page.clock>=1750,'updated data must remain stable before continuing');
+});
+
 test('background timer throttling past the normal deadline still checks refreshed stable rows',async()=>{
   const page=delayedRefreshFixture({firstPollDelay:20000});
   const response=await page.apply();
@@ -219,6 +276,14 @@ test('background timer throttling cannot make unchanged rows look fresh',async()
   assert.equal(response.ok,false);
   assert.match(response.error,/未能确认达人列表刷新完成/);
   assert.equal(page.row,'old-filter-row');
+});
+
+test('a hidden source page gets a longer wait and actionable recovery guidance',async()=>{
+  const page=delayedRefreshFixture({refreshAt:Infinity,hidden:true});
+  const response=await page.apply();
+  assert.equal(response.ok,false);
+  assert.match(response.error,/来源页没有切到前台/);
+  assert.ok(page.clock>=10000,'the scan must wait for foreground activation before changing filters');
 });
 
 test('filter sync does not release data while the list still reports loading',async()=>{
@@ -256,12 +321,12 @@ test('stopping during the filter refresh wait cancels the synchronization',async
 });
 
 test('a retry can finish a pending refresh once the new creator rows arrive',async()=>{
-  const page=delayedRefreshFixture({refreshAt:16000});
+  const page=delayedRefreshFixture({refreshAt:32000});
   assert.equal((await page.apply()).ok,false);
   const response=await page.apply();
   assert.equal(response.ok,true);
   assert.equal(page.row,'new-filter-row');
-  assert.ok(page.clock>=16700);
+  assert.ok(page.clock>=32700);
 });
 
 function independentMenusFixture({ controls = true, leftover = false, closeDelay = 0, preopened = null, ambiguous = null, refusesClose = false, stopAt = null, menuHiding = null } = {}) {

@@ -1,14 +1,18 @@
-import { loadState, saveConfig, saveCreators, subscribe, runtimeAvailable, getSourceTabs, startScan, stopScan, sanitizeCreator, safeProfileUrl } from './lib/store.js';
+import { loadState, saveAiData, saveConfig, saveCreators, subscribe, runtimeAvailable, getSourceTabs, startScan, stopScan, sanitizeCreator, safeProfileUrl } from './lib/store.js';
 import { DEFAULT_CONFIG, scoreCreator, parseRange, getLiveSettlement } from './lib/scoring.js';
+import { DEFAULT_AI_SETTINGS, DEFAULT_EVALUATION_PROMPT, mergeAiSettings, requestAiEvaluationBatch, unevaluatedRows, validateAiSettings } from './lib/ai.js';
 
 const $ = id => document.getElementById(id);
 const weightLabels = { category: '类目匹配', price: '商品价格带', settlement: '直播结算范围', skincare: '个人护理样本', scene: '直播在线与观看时长', liveProductSales: '单场商品销量', liveShare: '直播结算占比', gpm: '直播 GPM', liveSessions: '直播活跃度' };
 const numberFields = ['productPrice', 'priceMin', 'priceMax', 'minSettlement', 'maxSettlement', 'minLiveSessions', 'minLiveShare', 'minGpm'];
 const PAGE_SIZE = 20;
-const view = { demo: false, filters: { query: '', grade: '', category: '', coverage: '', period: '' }, sort: { key: 'score', direction: 'desc' }, page: 0, selected: new Set(), visible: new Set(), rows: [] };
-let state = { creators: [], config: structuredClone(DEFAULT_CONFIG), scan: { status: 'idle' } };
+const view = { demo: false, filters: { query: '', grade: '', category: '', coverage: '', period: '', wechat: '' }, sort: { key: 'score', direction: 'desc' }, page: 0, selected: new Set(), visible: new Set(), rows: [] };
+let state = { creators: [], config: structuredClone(DEFAULT_CONFIG), scan: { status: 'idle' }, aiSettings: { ...DEFAULT_AI_SETTINGS, apiKey: '' }, aiEvaluations: {}, aiStatus: { status: 'idle', completed: 0, total: 0, message: '' } };
+let activeAiController = null;
 let toastTimer;
 let reloadSequence = 0;
+let stateLoaded = false;
+let autoAiScanRunId = null;
 let platformFilterSequence = 0;
 let platformFilterState = { tabId: null, groups: [], selected: new Map(), ready: false, loading: false };
 let sourceTabs = new Map();
@@ -40,6 +44,7 @@ const columns = [
   { key: 'name', label: '达人', fixed: true },
   { key: 'wechat', label: '微信号', fixed: true },
   { key: 'score', label: '适配度 / 评级', fixed: true },
+  { key: 'aiEvaluation', label: 'AI评估', fixed: true },
   { key: 'category', label: '主推类目', default: true },
   { key: 'creatorLevel', label: '达人等级', default: true },
   { key: 'productPrices', label: '商品价格样本', fixed: true },
@@ -130,6 +135,7 @@ function liveSettlementLabel(creator) {
 function activateDialog(id) { if (!$(id).open) $(id).showModal(); }
 function visibleColumns() { return columns.filter(column => column.fixed || view.visible.has(column.key)); }
 function isRunning() { return ['running', 'starting', 'scanning', 'enriching', 'stopping'].includes(state.scan?.status); }
+function isAiRunning() { return Boolean(activeAiController) || state.aiStatus?.status === 'running'; }
 function safeSource(raw) {
   try { const url = new URL(raw); return url.origin === 'https://buyin.jinritemai.com' ? url.href : null; } catch { return null; }
 }
@@ -170,6 +176,7 @@ function filteredRows(rows) {
     if (f.coverage === 'complete' && (r.coverage < 100 || r.grade === '待配置')) return false;
     if (f.coverage === 'incomplete' && r.coverage >= 100 && r.grade !== '待配置') return false;
     if (f.period && (c.period || '__missing__') !== f.period) return false;
+    if (f.wechat === 'collected' && !wechatValue(c)) return false;
     return true;
   });
 }
@@ -177,6 +184,7 @@ function compareRows(a, b) {
   const key = view.sort.key;
   let av, bv;
   if (key === 'score' || key === 'coverage') { av = a.result[key]; bv = b.result[key]; }
+  else if (key === 'aiEvaluation') { av = state.aiEvaluations?.[a.creator.id]?.fitScore; bv = state.aiEvaluations?.[b.creator.id]?.fitScore; }
   else if (key === 'liveSettlement') { av = getLiveSettlement(a.creator)?.min; bv = getLiveSettlement(b.creator)?.min; }
   else if (key === 'skincare') { av = a.creator.productSampleSize ? a.creator.skincareHits / a.creator.productSampleSize : null; bv = b.creator.productSampleSize ? b.creator.skincareHits / b.creator.productSampleSize : null; }
   else if (columns.find(column => column.key === key)?.numeric) { av = parseRange(metricValue(a.creator, key))?.min; bv = parseRange(metricValue(b.creator, key))?.min; }
@@ -201,7 +209,7 @@ function render() {
   text('mode-label', view.demo ? '演示数据 · 独立预览' : '本机数据');
   text('demo-toggle', view.demo ? '返回真实数据' : '查看演示');
   $('demo-banner').hidden = !view.demo;
-  $('open-scan').disabled = view.demo; $('empty-scan').disabled = view.demo;
+  $('open-scan').disabled = view.demo || isAiRunning(); $('empty-scan').disabled = view.demo || isAiRunning();
   $('import-json').disabled = view.demo; $('export-json').disabled = view.demo;
   const configured = chosenConfig.configured && chosenConfig.category;
   text('rules-status', configured ? '已配置' : '未设置');
@@ -210,7 +218,7 @@ function render() {
   const price = chosenConfig.productPrice ? `商品 ¥${chosenConfig.productPrice}` : '售价未设置';
   const settlement = `直播结算 ${compactMoney(chosenConfig.minSettlement || 0)}–${compactMoney(chosenConfig.maxSettlement ?? Infinity)}`;
   text('rules-description', configured ? `${price} · ${settlement}${view.demo ? ' · 演示规则' : ''}` : '设置类目、价格带与数据门槛后生成适配评级。');
-  renderScan(); renderTable(rows);
+  renderScan(); renderAiDialog(); renderTable(rows);
 }
 function renderTable(scoredRows = scoreRows()) {
   const rows = filteredRows(scoredRows).sort(compareRows);
@@ -271,6 +279,13 @@ function renderTable(scoredRows = scoreRows()) {
         const value = el('div', 'score-cell');
         value.append(el('span', 'score-number', result.score === null ? '—' : result.score), gradeBadge(result.grade));
         cell.append(value); cell.title = result.reasons.join('；');
+      } else if (column.key === 'aiEvaluation') {
+        const assessment = state.aiEvaluations?.[creator.id];
+        if (assessment) {
+          const value = el('div', 'score-cell');
+          value.append(el('span', 'score-number', assessment.fitScore), el('span', 'grade-badge grade-pending', assessment.priority));
+          cell.append(value); cell.title = assessment.summary || '打开达人详情查看 AI 评估依据。';
+        } else { cell.textContent = '未评估'; cell.classList.add('missing-value'); }
       } else if (column.key === 'productPrices') {
         const prices = Array.isArray(creator.observedProductPrices) ? creator.observedProductPrices : [];
         cell.textContent = prices.length ? prices.join('、') : '待核实';
@@ -328,15 +343,133 @@ function renderScan() {
   text('scan-panel-status', status); text('scan-panel-badge', active ? '进行中' : scan.status === 'idle' ? '待开始' : '已结束');
   $('scan-panel-badge').className = `badge ${active ? 'badge-success' : 'badge-neutral'}`;
   text('scan-panel-message', scan.message || '扫描结果会按达人去重，自动更新到候选库。');
-  const stats = [['已扫描批次', scan.pages ?? 0], ['已发现达人', scan.discovered ?? 0], ['已读取详情', scan.enriched ?? 0]];
+  const stats = [['已扫描批次', scan.pages ?? 0], ['已发现达人', scan.discovered ?? 0], ['已读取详情', scan.enriched ?? 0], ['已跳过无微信', scan.skippedNoWechat ?? 0], ['未核实未保存', scan.skippedUnverified ?? 0]];
   $('scan-stats').replaceChildren(...stats.map(([label, value]) => { const item = el('div'); item.append(el('dt', '', label), el('dd', '', numberLabel(value))); return item; }));
   const issues = Array.isArray(scan.issues) ? scan.issues : [];
   $('scan-issues').hidden = issues.length === 0;
   $('scan-issue-list').replaceChildren(...issues.slice(-20).map(issue => el('li', '', String(issue))));
   $('stop-scan').disabled = !active || view.demo;
-  $('start-scan').disabled = active || view.demo || !runtimeAvailable() || platformFilterState.loading || !platformFilterState.ready || platformFilterState.tabId !== Number($('source-tab').value);
+  $('start-scan').disabled = active || isAiRunning() || view.demo || !runtimeAvailable() || platformFilterState.loading || !platformFilterState.ready || platformFilterState.tabId !== Number($('source-tab').value);
   $('source-tab').disabled = active; $('refresh-tabs').disabled = active || platformFilterState.loading || !runtimeAvailable();
 }
+function renderAiDialog() {
+  const settings = state.aiSettings || { ...DEFAULT_AI_SETTINGS, apiKey: '' };
+  const status = state.aiStatus || { status: 'idle', completed: 0, total: 0, message: '' };
+  const labels = { idle: '尚未开始 AI 评估', running: '正在评估候选人', completed: 'AI 评估完成', stopped: 'AI 评估已停止', interrupted: '上次评估中断', error: 'AI 评估遇到问题' };
+  const active = isAiRunning();
+  const total = Number(status.total) || 0, completed = Number(status.completed) || 0;
+  const pendingAiCount = unevaluatedRows(scoreRows(), state.aiEvaluations).length;
+  let endpointHost = '腾讯云接口';
+  try { endpointHost = new URL(settings.baseUrl).hostname; } catch { /* Invalid saved values are corrected in settings. */ }
+  text('ai-settings-status', settings.apiKey ? `已配置：${settings.model} · ${endpointHost}` : '尚未配置 API Key');
+  text('ai-progress-title', labels[status.status] || 'AI 评估记录');
+  text('ai-progress-count', `${numberLabel(completed)} / ${numberLabel(total)}`);
+  text('ai-progress-message', status.message || `候选人数：${numberLabel(state.creators.length)}。开始后会按批次逐步保存结果。`);
+  $('ai-progress-bar').max = Math.max(1, total); $('ai-progress-bar').value = Math.min(completed, total);
+  text('start-ai-evaluation', `评估未评估达人（${numberLabel(pendingAiCount)}）`);
+  $('start-ai-evaluation').disabled = !runtimeAvailable() || view.demo || !pendingAiCount || !settings.apiKey || active || isRunning();
+  $('rerun-ai-evaluation').disabled = !runtimeAvailable() || view.demo || !state.creators.length || !settings.apiKey || active || isRunning();
+  $('stop-ai-evaluation').disabled = !activeAiController;
+  $('save-ai-settings').disabled = active;
+}
+
+function openAiDialog() {
+  if (view.demo) return toast('AI 评估仅对本机真实候选资料开放。');
+  const settings = state.aiSettings || { ...DEFAULT_AI_SETTINGS, apiKey: '' };
+  $('ai-base-url').value = settings.baseUrl || DEFAULT_AI_SETTINGS.baseUrl;
+  $('ai-model').value = settings.model || DEFAULT_AI_SETTINGS.model;
+  $('ai-api-key').value = '';
+  $('ai-evaluation-prompt').value = settings.evaluationPrompt || DEFAULT_EVALUATION_PROMPT;
+  $('ai-api-key').placeholder = settings.apiKey ? '已配置；留空保留当前密钥' : '请输入腾讯云 API Key';
+  renderAiDialog();
+  activateDialog('ai-dialog');
+}
+
+async function saveAiSettingsFromForm(event) {
+  event.preventDefault();
+  try {
+    if (!runtimeAvailable()) throw new Error('请在 Edge 加载扩展后配置并调用腾讯云接口。');
+    const previousPrompt = validateAiSettings(state.aiSettings).evaluationPrompt;
+    const settings = mergeAiSettings(state.aiSettings, {
+      baseUrl: $('ai-base-url').value,
+      model: $('ai-model').value,
+      apiKey: $('ai-api-key').value.trim(),
+      evaluationPrompt: $('ai-evaluation-prompt').value
+    });
+    const promptChanged = settings.evaluationPrompt !== previousPrompt;
+    const originPermission = `${new URL(settings.baseUrl).origin}/*`;
+    if (!await chrome.permissions.request({ origins: [originPermission] })) throw new Error('未获得该腾讯云域名的访问权限，接口设置未保存。');
+    await saveAiData({ aiSettings: settings });
+    state.aiSettings = settings;
+    $('ai-api-key').value = '';
+    $('ai-api-key').placeholder = '已配置；留空保留当前密钥';
+    renderAiDialog();
+    toast(promptChanged ? '评估提示词已更新，将按新提示词全量重评。' : '腾讯云 AI 接口设置已保存在本机。');
+    if (promptChanged && state.creators.length) void startAiEvaluation({ automatic: true, all: true });
+    else if (state.scan?.status === 'completed' && unevaluatedRows(scoreRows(), state.aiEvaluations).length) void startAiEvaluation({ automatic: true });
+  } catch (error) { text('ai-settings-status', error.message || String(error)); }
+}
+
+function aiCreatorInput(row, index) {
+  const { creator: c } = row;
+  return {
+    ref: `R${index + 1}`,
+    metrics: {
+      category: c.category, creatorLevel: c.creatorLevel, contentType: c.contentType,
+      followers: c.followers, period: c.period, settlement: c.settlement, liveSettlement: liveSettlementLabel(c),
+      liveShare: c.liveShare, gpm: c.gpm, liveSessions: c.liveSessions, avgPrice: c.avgPrice,
+      observedProductPrices: (c.observedProductPrices || []).slice(0, 20), productNames: (c.productNames || []).slice(0, 40), skincareHits: c.skincareHits,
+      productSampleSize: c.productSampleSize, productTotal: c.productTotal, scene: c.scene, scenePeriod: c.scenePeriod,
+      dataIssues: (c.issues || []).slice(0, 8)
+    }
+  };
+}
+
+async function startAiEvaluation({ automatic = false, all = false } = {}) {
+  if (view.demo) return toast('演示资料不会发送给 AI。');
+  if (!runtimeAvailable()) return toast('请在 Edge 加载扩展后使用 AI 评估。');
+  if (isRunning()) return toast('请等当前扫描结束后再开始 AI 评估。');
+  const rows = all ? scoreRows() : unevaluatedRows(scoreRows(), state.aiEvaluations);
+  if (!rows.length) return automatic ? undefined : toast(all ? '候选库为空，暂无可重新评估的达人。' : '所有候选人都已有 AI 评估，无需重复评估。');
+  let settings;
+  try { settings = validateAiSettings(state.aiSettings); }
+  catch (error) { return text('ai-progress-message', error.message); }
+  if (!settings.apiKey) return text('ai-progress-message', '请先保存腾讯云 API Key。');
+  const controller = new AbortController(), runId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  activeAiController = controller;
+  state.aiStatus = { status: 'running', runId, total: rows.length, completed: 0, message: `准备使用${all ? '新提示词全量重评' : '增量评估'}；共 ${rows.length} 位候选人，已有结果在对应达人重评成功前会保留。`, startedAt: new Date().toISOString() };
+  try {
+    await saveAiData({ aiStatus: state.aiStatus });
+    renderAiDialog(); renderScan();
+    const batchSize = 8;
+    for (let offset = 0; offset < rows.length; offset += batchSize) {
+      if (controller.signal.aborted) throw new DOMException('已停止', 'AbortError');
+      const batch = rows.slice(offset, offset + batchSize), records = batch.map(aiCreatorInput);
+      const evaluated = await requestAiEvaluationBatch({ settings, creators: records, signal: controller.signal });
+      const nextEvaluations = { ...(state.aiEvaluations || {}) }, evaluatedAt = new Date().toISOString();
+      for (let index = 0; index < batch.length; index++) {
+        const item = evaluated.get(`R${index + 1}`);
+        nextEvaluations[batch[index].creator.id] = { ...item, model: settings.model, evaluatedAt };
+      }
+      state.aiEvaluations = nextEvaluations;
+      const completed = Math.min(offset + batch.length, rows.length);
+      state.aiStatus = { ...state.aiStatus, completed, message: `已评估 ${completed} / ${rows.length} 位；结果逐批保存在本机。` };
+      await saveAiData({ aiEvaluations: nextEvaluations, aiStatus: state.aiStatus });
+      renderTable(); renderAiDialog();
+    }
+    state.aiStatus = { ...state.aiStatus, status: 'completed', message: `已完成 ${rows.length} 位候选人的 AI 评估。`, finishedAt: new Date().toISOString() };
+    await saveAiData({ aiStatus: state.aiStatus });
+    toast(all ? `已按当前提示词重新评估全部 ${rows.length} 位达人；原结果已逐批更新。` : `AI 已评估 ${rows.length} 位新候选人；已有评估已保留。`);
+  } catch (error) {
+    const stopped = controller.signal.aborted || error?.name === 'AbortError';
+    state.aiStatus = { ...state.aiStatus, status: stopped ? 'stopped' : 'error', message: stopped ? `已停止；已保存 ${state.aiStatus.completed || 0} 位已完成评估。` : error?.message || String(error), finishedAt: new Date().toISOString() };
+    await saveAiData({ aiStatus: state.aiStatus });
+  } finally {
+    if (activeAiController === controller) activeAiController = null;
+    renderAiDialog(); renderScan(); renderTable();
+  }
+}
+
 async function refreshSourceTabs() {
   const select = $('source-tab'), previous = select.value;
   try {
@@ -352,6 +485,12 @@ async function discoverPlatformFilters() {
   const container = $('platform-filter-options'), tabId = Number($('source-tab').value);
   const sequence = ++platformFilterSequence;
   const isCurrent = () => sequence === platformFilterSequence && tabId === Number($('source-tab').value);
+  if (isRunning()) {
+    platformFilterState = { ...platformFilterState, tabId, loading: false, ready: false };
+    container.replaceChildren(el('p', 'field-help', '扫描正在进行，暂不重复读取筛选项。等扫描结束后点击“刷新”即可重新读取。'));
+    renderScan();
+    return;
+  }
   platformFilterState = { tabId, groups: [], selected: new Map(), ready: false, loading: runtimeAvailable() && Boolean(tabId) };
   renderScan();
   container.replaceChildren(el('p', 'field-help', '正在读取精选联盟的可选筛选项…'));
@@ -421,7 +560,11 @@ async function discoverPlatformFilters() {
   } catch (error) {
     if (!isCurrent()) return;
     platformFilterState.ready = false;
-    container.replaceChildren(el('p', 'form-error', `筛选项读取失败：${error.message}`));
+    if (isRunning() && /扫描中不能读取筛选项/.test(error.message)) {
+      container.replaceChildren(el('p', 'field-help', '扫描正在进行，暂不重复读取筛选项。等扫描结束后点击“刷新”即可重新读取。'));
+    } else {
+      container.replaceChildren(el('p', 'form-error', `筛选项读取失败：${error.message}`));
+    }
   } finally {
     if (sequence === platformFilterSequence) { platformFilterState.loading = false; renderScan(); }
   }
@@ -553,6 +696,19 @@ function openDetail({ creator: c, result: r }) {
     item.append(header, el('p', '', dimension.reason)); dimensions.append(item);
   }
   body.append(dimensions);
+  const assessment = state.aiEvaluations?.[c.id];
+  if (assessment) {
+    const aiSection = detailSection('AI 商务评估'), label = el('p', 'field-help', 'AI 输出仅作辅助判断；请结合来源页面和实际沟通核实。');
+    aiSection.append(label);
+    addFields(aiSection, [['AI 适配分', `${assessment.fitScore} / 100`], ['合作建议', assessment.priority], ['使用模型', assessment.model], ['评估时间', formatDate(assessment.evaluatedAt)]]);
+    aiSection.append(el('p', 'ai-summary', assessment.summary || '未提供简要结论。'));
+    for (const [heading, items] of [['优势', assessment.strengths], ['风险', assessment.risks], ['建议核实', assessment.followUp]]) {
+      if (!items?.length) continue;
+      const group = el('div', 'ai-detail-list'), title = el('strong', '', heading), list = el('ul');
+      list.append(...items.map(item => el('li', '', item))); group.append(title, list); aiSection.append(group);
+    }
+    body.append(aiSection);
+  }
   const warnings = [...new Set([...(r.hardFailures || []), ...r.missing.map(label => `${label}仍需核实`), ...(c.issues || [])])];
   if (warnings.length) { const section = detailSection('需要核实'); const list = el('ul', 'detail-notes'); list.append(...warnings.map(value => el('li', '', value))); section.append(list); body.append(section); }
   const evidence = Object.entries(c.evidence || {});
@@ -588,15 +744,21 @@ function csvValue(raw) {
 function exportCsv() {
   const selected = view.selected.size ? scoreRows().filter(row => view.selected.has(row.creator.id)).sort(compareRows) : view.rows;
   if (!selected.length) return toast('当前没有可导出的达人。');
-  const headers = ['数据类型', '达人名称', '微信号', '微信读取状态', '适配分', '评级', '评分资料覆盖率', '主推类目', '达人等级', '商品价格样本', '带货方式', '平均件单价（元）', '全部带货结算额（元）', '直播结算总额（元，含推算标记）', '直播结算占比', '直播GPM（元）', '直播场次', '粉丝数', '护肤关键词命中数', '已读商品样本数', '页面商品总数', '场景看播人数', '场景场均在线', '场景停留时长', '场景成交转化率', '场景统计周期', '带货统计周期', '采集时间（北京时间）', '评分依据', '待核实项', '达人主页'];
-  const rows = selected.map(({ creator: c, result: r }) => [view.demo ? '虚构演示数据' : '本机采集数据', c.name, wechatValue(c), wechatStatusLabel(c), r.score, r.grade, `${r.coverage}%`, c.category, c.creatorLevel, (c.observedProductPrices || []).join('、'), c.contentType, c.avgPrice, c.settlement, liveSettlementLabel(c), c.liveShare, c.gpm, c.liveSessions, c.followers, c.skincareHits, c.productSampleSize, c.productTotal, c.scene?.viewers, c.scene?.avgOnline, c.scene?.avgWatchDuration, c.scene?.conversionRate, c.scenePeriod, c.period, absoluteDate(c.capturedAt), r.reasons.join('；'), [...r.missing, ...(c.issues || [])].join('；'), view.demo ? '演示数据无真实主页' : safeProfileUrl(c.profileUrl) || '']);
+  const headers = ['数据类型', '达人名称', '微信号', '微信读取状态', '适配分', '评级', '评分资料覆盖率', 'AI适配分', 'AI合作建议', 'AI评语', '主推类目', '达人等级', '商品价格样本', '带货方式', '平均件单价（元）', '全部带货结算额（元）', '直播结算总额（元，含推算标记）', '直播结算占比', '直播GPM（元）', '直播场次', '粉丝数', '护肤关键词命中数', '已读商品样本数', '页面商品总数', '场景看播人数', '场景场均在线', '场景停留时长', '场景成交转化率', '场景统计周期', '带货统计周期', '采集时间（北京时间）', '评分依据', '待核实项', '达人主页'];
+  const rows = selected.map(({ creator: c, result: r }) => { const ai = view.demo ? null : state.aiEvaluations?.[c.id]; return [view.demo ? '虚构演示数据' : '本机采集数据', c.name, wechatValue(c), wechatStatusLabel(c), r.score, r.grade, `${r.coverage}%`, ai?.fitScore ?? '', ai?.priority || '', ai?.summary || '', c.category, c.creatorLevel, (c.observedProductPrices || []).join('、'), c.contentType, c.avgPrice, c.settlement, liveSettlementLabel(c), c.liveShare, c.gpm, c.liveSessions, c.followers, c.skincareHits, c.productSampleSize, c.productTotal, c.scene?.viewers, c.scene?.avgOnline, c.scene?.avgWatchDuration, c.scene?.conversionRate, c.scenePeriod, c.period, absoluteDate(c.capturedAt), r.reasons.join('；'), [...r.missing, ...(c.issues || [])].join('；'), view.demo ? '演示数据无真实主页' : safeProfileUrl(c.profileUrl) || '']; });
   download('\ufeff' + [headers, ...rows].map(row => row.map(csvValue).join(',')).join('\r\n'), `${view.demo ? '演示数据-' : ''}达人筛选-${filenameDate()}.csv`, 'text/csv;charset=utf-8');
   toast(`已导出 ${selected.length} 位${view.demo ? '演示' : ''}达人。`);
 }
 function exportBackup() {
   if (view.demo) return toast('演示数据不写入真实备份。');
-  download(JSON.stringify({ format: 'creator-selection-desk', version: 1, exportedAt: new Date().toISOString(), creators: state.creators, config: state.config }, null, 2), `达人库备份-${filenameDate()}.json`, 'application/json');
-  toast('已导出达人库与评分规则备份。');
+  download(JSON.stringify({ format: 'creator-selection-desk', version: 1, exportedAt: new Date().toISOString(), creators: state.creators, config: state.config, aiEvaluations: state.aiEvaluations || {} }, null, 2), `达人库备份-${filenameDate()}.json`, 'application/json');
+  toast('已导出达人库、评分规则与 AI 评估结果；腾讯云密钥不会导出。');
+}
+function sanitizeAiEvaluation(raw) {
+  if (!raw || typeof raw !== 'object' || !Number.isInteger(raw.fitScore) || raw.fitScore < 0 || raw.fitScore > 100 || !['优先联系', '先小样测试', '谨慎观察'].includes(raw.priority)) return null;
+  const list = value => Array.isArray(value) ? value.slice(0, 5).map(item => String(item).slice(0, 240)) : [];
+  const evaluatedAt = typeof raw.evaluatedAt === 'string' && Number.isFinite(Date.parse(raw.evaluatedAt)) ? new Date(raw.evaluatedAt).toISOString() : null;
+  return { fitScore: raw.fitScore, priority: raw.priority, summary: String(raw.summary || '').slice(0, 700), strengths: list(raw.strengths), risks: list(raw.risks), followUp: list(raw.followUp), model: String(raw.model || '').slice(0, 200), ...(evaluatedAt ? { evaluatedAt } : {}) };
 }
 async function importBackup(event) {
   const file = event.target.files?.[0]; event.target.value = '';
@@ -607,18 +769,24 @@ async function importBackup(event) {
     const parsed = JSON.parse(await file.text());
     const entries = Array.isArray(parsed) ? parsed : parsed.creators;
     if (!Array.isArray(entries) || entries.length > 10000) throw new Error('请选择有效的达人 JSON 备份，最多包含 10,000 位达人。');
-    const creators = entries.map(sanitizeCreator).filter(c => c && !c.id.startsWith('demo-'));
-    if (!creators.length) throw new Error('备份中没有可导入的真实达人，或缺少有效的精选联盟主页。');
-    await saveCreators(creators);
+    const creators = entries.map(sanitizeCreator).filter(c => c?.wechat && !c.id.startsWith('demo-'));
+    if (!creators.length) throw new Error('备份中没有带有效微信号的真实达人。');
+    const importResult = await saveCreators(creators);
+    if (parsed.aiEvaluations && typeof parsed.aiEvaluations === 'object' && !Array.isArray(parsed.aiEvaluations)) {
+      const validIds = new Set(creators.map(creator => creator.id)), imported = {};
+      for (const [id, raw] of Object.entries(parsed.aiEvaluations).slice(0, 10000)) if (validIds.has(id)) { const safe = sanitizeAiEvaluation(raw); if (safe) imported[id] = safe; }
+      if (Object.keys(imported).length) { state.aiEvaluations = { ...state.aiEvaluations, ...imported }; await saveAiData({ aiEvaluations: state.aiEvaluations }); }
+    }
     await reload();
-    toast(`已合并 ${creators.length} 条达人资料${creators.length < entries.length ? `，跳过 ${entries.length - creators.length} 条无效或演示数据` : ''}。评分沿用当前规则。`);
+    const accepted = Number(importResult?.accepted ?? creators.length);
+    toast(`已合并 ${accepted} 位有微信号的达人${accepted < entries.length ? `，跳过 ${entries.length - accepted} 条无效、演示或无微信记录` : ''}。评分沿用当前规则。`);
   } catch (error) { toast(`导入失败：${error.message}`); }
 }
 
 function clearFilters() {
-  view.filters = { query: '', grade: '', category: '', coverage: '', period: '' }; view.page = 0;
+  view.filters = { query: '', grade: '', category: '', coverage: '', period: '', wechat: '' }; view.page = 0;
   $('search').value = '';
-  for (const key of ['grade', 'category', 'coverage', 'period']) $(`filter-${key}`).value = '';
+  for (const key of ['grade', 'category', 'coverage', 'period', 'wechat']) $(`filter-${key}`).value = '';
   renderTable();
 }
 function toggleDemo() {
@@ -628,19 +796,47 @@ function toggleDemo() {
 }
 async function reload() {
   const sequence = ++reloadSequence;
-  try { const next = await loadState(); if (sequence !== reloadSequence) return; state = next; render(); }
+  try {
+    let removedNoWechat = 0;
+    if (!stateLoaded && runtimeAvailable()) {
+      const cleanup = await chrome.runtime.sendMessage({ type: 'CREATOR_PRUNE_NO_WECHAT' });
+      if (!cleanup?.ok) throw new Error(cleanup?.error || '清理无微信号达人失败');
+      removedNoWechat = Number(cleanup.removed) || 0;
+    }
+    const previousScan = state.scan || {};
+    const next = await loadState(); if (sequence !== reloadSequence) return;
+    if (!stateLoaded && next.aiStatus?.status === 'running') {
+      next.aiStatus = { ...next.aiStatus, status: 'interrupted', message: '工作台页面曾关闭或重载；已保存的批次结果保留，可重新评估全部候选人。' };
+      await saveAiData({ aiStatus: next.aiStatus });
+    }
+    const scanJustCompleted = stateLoaded && ['running', 'enriching'].includes(previousScan.status)
+      && next.scan?.status === 'completed' && previousScan.runId === next.scan.runId;
+    if (['running', 'enriching'].includes(next.scan?.status)) autoAiScanRunId = next.scan.runId || null;
+    stateLoaded = true; state = next; render();
+    if (scanJustCompleted && autoAiScanRunId && autoAiScanRunId === next.scan.runId) {
+      autoAiScanRunId = null;
+      if (state.aiSettings?.apiKey) void startAiEvaluation({ automatic: true });
+      else text('ai-progress-message', '新扫描已完成；配置腾讯云 API Key 后，可评估尚未评估的达人。');
+    }
+    if (removedNoWechat) toast(`已从达人库清理 ${removedNoWechat} 位没有有效微信号的达人。`);
+  }
   catch (error) { toast(`读取本机数据失败：${error.message}`); }
 }
 
 function wireEvents() {
   for (const id of ['open-rules', 'nav-rules', 'empty-rules']) $(id).addEventListener('click', openRules);
   for (const id of ['open-scan', 'empty-scan', 'scan-more']) $(id).addEventListener('click', openScan);
-  for (const [id, dialog] of [['close-rules', 'rules-dialog'], ['close-scan', 'scan-dialog'], ['close-detail', 'detail-dialog']]) $(id).addEventListener('click', () => $(dialog).close());
+  for (const [id, dialog] of [['close-rules', 'rules-dialog'], ['close-scan', 'scan-dialog'], ['close-ai', 'ai-dialog'], ['close-detail', 'detail-dialog']]) $(id).addEventListener('click', () => $(dialog).close());
   $('nav-table').addEventListener('click', () => { document.querySelector('.table-card').scrollIntoView({ behavior: 'smooth', block: 'start' }); });
   for (const id of ['demo-toggle', 'exit-demo']) $(id).addEventListener('click', toggleDemo);
+  $('open-ai').addEventListener('click', openAiDialog);
+  $('ai-settings-form').addEventListener('submit', saveAiSettingsFromForm);
+  $('start-ai-evaluation').addEventListener('click', () => { void startAiEvaluation(); });
+  $('rerun-ai-evaluation').addEventListener('click', () => { void startAiEvaluation({ all: true }); });
+  $('stop-ai-evaluation').addEventListener('click', () => activeAiController?.abort());
   $('rules-form').addEventListener('submit', submitRules);
   $('search').addEventListener('input', event => { view.filters.query = event.target.value; view.page = 0; renderTable(); });
-  for (const key of ['grade', 'category', 'coverage', 'period']) $(`filter-${key}`).addEventListener('change', event => { view.filters[key] = event.target.value; view.page = 0; renderTable(); });
+  for (const key of ['grade', 'category', 'coverage', 'period', 'wechat']) $(`filter-${key}`).addEventListener('change', event => { view.filters[key] = event.target.value; view.page = 0; renderTable(); });
   $('reset-filters').addEventListener('click', clearFilters);
   $('clear-selection').addEventListener('click', () => { view.selected.clear(); renderTable(); });
   $('previous-page').addEventListener('click', () => { view.page = Math.max(0, view.page - 1); renderTable(); });
@@ -659,7 +855,12 @@ function wireEvents() {
       if (!Number.isInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > 30) throw new Error('扫描页数须为 1–30 之间的整数。');
       if (!Number.isInteger(options.maxCreators) || options.maxCreators < 1 || options.maxCreators > 500) throw new Error('达人数须为 1–500 之间的整数。');
       $('start-scan').disabled = true; await startScan(options); await reload(); toast('扫描任务已开始，结果会自动更新到表格。');
-    } catch (error) { showError('scan-error', error); renderScan(); }
+    } catch (error) {
+      await reload();
+      const recorded = state.scan?.status === 'error' && String(state.scan.message || '').includes(error?.message || String(error));
+      if (!recorded) showError('scan-error', error);
+      renderScan();
+    }
   });
   $('stop-scan').addEventListener('click', async () => { try { $('stop-scan').disabled = true; await stopScan(); await reload(); toast('已请求停止扫描，已采集资料会保留。'); } catch (error) { showError('scan-error', error); renderScan(); } });
   $('export-csv').addEventListener('click', exportCsv); $('export-json').addEventListener('click', exportBackup);
@@ -669,5 +870,5 @@ function wireEvents() {
 }
 
 completeBusinessFields(); buildWeightFields(); buildColumnMenu(); wireEvents();
-subscribe(() => { void reload(); });
 await reload();
+subscribe(() => { void reload(); });
